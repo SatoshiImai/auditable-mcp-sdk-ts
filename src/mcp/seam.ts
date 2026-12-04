@@ -521,6 +521,8 @@ interface ToolCall {
   readonly hostCapability: AuditCapability | undefined;
   /** The session the host issued with the call, if it issued one (§6.3). */
   readonly session: ToolSession | undefined;
+  /** A read without an `origin`, or a call with one: unnegotiated, whatever the declarations (§6.2). */
+  readonly originMisplaced: boolean;
   /** The session this tool issues for itself when the call is not negotiated (§6.2, §6.3). */
   readonly ownSessionId: string;
   readonly taskAugmented: boolean;
@@ -640,7 +642,7 @@ export class McpAuditCall implements AuditTransport {
       return session.negotiation;
     }
     let result = negotiate(this.#call.hostCapability, offered);
-    if (result.negotiated && (session === undefined || this.#call.taskAugmented)) {
+    if (result.negotiated && (session === undefined || this.#call.taskAugmented || this.#call.originMisplaced)) {
       result = { ...result, outcome: NegotiationOutcome.NO_SESSION, negotiated: false };
     }
     if (session !== undefined) {
@@ -911,9 +913,13 @@ export class McpAuditTransport extends FrameSeam {
     call.currentId = frame.id;
     const parsed = auditRequestMetaSchema.safeParse(metaOf(frame.params)[EXTENSION_ID]);
     let responses: Record<string, unknown> = {};
-    if (!parsed.success || parsed.data.session_id !== call.session?.sessionId) {
-      // A retry that does not name this call's session answers none of its attempts, which fails them
-      // closed (§6, §6.4).
+    if (
+      !parsed.success ||
+      parsed.data.session_id !== call.session?.sessionId ||
+      parsed.data.origin !== call.session?.origin
+    ) {
+      // A retry that does not name this call's session, or a read's retry that does not carry its `origin`, answers
+      // none of its attempts, which fails them closed (§6, §6.3, §6.4).
       console.error(`auditable-mcp: a retry of tools/call ${String(call.originalId)} did not carry its audit session`);
     } else {
       responses = parsed.data.responses ?? {};
@@ -1009,7 +1015,10 @@ export class McpAuditTransport extends FrameSeam {
     const meta = metaOf(params);
     const issued = auditRequestMetaSchema.safeParse(meta[EXTENSION_ID]);
     const declared = modern ? capabilityOf(meta[CLIENT_CAPABILITIES_META_KEY]) : this.#handshakeCapability;
-    const origin = issued.success && frame.method === RESOURCES_READ_METHOD ? issued.data.origin : undefined;
+    const carriedOrigin = issued.success ? issued.data.origin : undefined;
+    const origin = frame.method === RESOURCES_READ_METHOD ? carriedOrigin : undefined;
+    const originMisplaced =
+      issued.success && (frame.method === RESOURCES_READ_METHOD) === (carriedOrigin === undefined);
     const session = issued.success ? this.#acquireSession(issued.data.session_id, declared, origin) : undefined;
     this.#forgetCancelled(idKey(frame.id));
     this.#calls.set(idKey(frame.id), {
@@ -1019,6 +1028,7 @@ export class McpAuditTransport extends FrameSeam {
       session,
       ownSessionId: newSessionId(),
       taskAugmented: isTaskAugmented(params),
+      originMisplaced,
       numbering: session?.numbering ?? new SessionNumbering(),
       ids: new Set([idKey(frame.id)]),
       currentId: frame.id,
@@ -1383,6 +1393,8 @@ export class McpAuditReceiver extends FrameSeam {
    * reads this host audits, on this connection to the server that returned it (§6.2, §6.3).
    */
   readonly #linked = new Map<string, string>();
+  /** Whether the tool's handshake declaration fits this host's: only then are its calls audited (§6.1, §6.2). */
+  #toolNegotiated = false;
   /** The handshake request whose result carries the tool's declaration, until that result is read. */
   #handshakeId: string | undefined;
   #handshakeRead = false;
@@ -1570,13 +1582,14 @@ export class McpAuditReceiver extends FrameSeam {
    * the host's decision, made on `capabilityOf(client.getServerCapabilities())`. What the binding owes it
    * is that the fact is not silent, since every call the tool makes is otherwise unaudited.
    */
-  #checkDeclaration(capabilities: unknown): void {
+  /** Warn when the tool's declaration does not fit; whether it fits (§6.1, §6.2). */
+  #checkDeclaration(capabilities: unknown): boolean {
     const declared = capabilityOf(capabilities);
     if (declared === undefined) {
       console.warn(
         `auditable-mcp: the tool declared no auditable-mcp capability in the handshake (outcome ${NegotiationOutcome.UNDECLARED}); its calls are not audited`,
       );
-      return;
+      return false;
     }
     const fit = negotiate(this.#endpoint.capability, declared);
     if (!fit.negotiated) {
@@ -1586,6 +1599,7 @@ export class McpAuditReceiver extends FrameSeam {
           `levelFit=${fit.levelFit} countersignFit=${fit.countersignFit}); its calls are not audited`,
       );
     }
+    return fit.negotiated;
   }
 
   /** Write the host's declaration wherever this request carries the client's capabilities (§6.1). */
@@ -1726,7 +1740,7 @@ export class McpAuditReceiver extends FrameSeam {
     if (isResponse(frame) && this.#handshakeId !== undefined && idKey(frame.id) === this.#handshakeId) {
       this.#handshakeId = undefined;
       this.#handshakeRead = true;
-      this.#checkDeclaration(frame.result?.capabilities);
+      this.#toolNegotiated = this.#checkDeclaration(frame.result?.capabilities);
       return frame;
     }
     if (frame.method === OUTCOME_METHOD && isRequest(frame)) {
@@ -1972,14 +1986,27 @@ export class McpAuditReceiver extends FrameSeam {
 
   /** Note each resource a call's result links, with its session, where this host audits reads (§6.2, §6.3). */
   #rememberLinks(call: HostCall, result: Record<string, unknown> | undefined): void {
-    if (call.method !== TOOLS_CALL_METHOD || this.#endpoint.capability.spec_version !== SPEC_VERSION) {
+    // A call is audited when the tool's declaration fits this host's, and reads are audited from this version on.
+    if (
+      call.method !== TOOLS_CALL_METHOD ||
+      !this.#toolNegotiated ||
+      this.#endpoint.capability.spec_version !== SPEC_VERSION
+    ) {
       return;
     }
     const content = result?.content;
     for (const item of Array.isArray(content) ? content : []) {
       if (isObject(item) && item.type === RESOURCE_LINK_TYPE && typeof item.uri === 'string') {
+        this.#linked.delete(item.uri);
         this.#linked.set(item.uri, call.sessionId);
       }
+    }
+    // The most recent links are kept, as many as the idle sessions a connection keeps.
+    for (const uri of this.#linked.keys()) {
+      if (this.#linked.size <= MAX_IDLE_SESSIONS) {
+        break;
+      }
+      this.#linked.delete(uri);
     }
   }
 

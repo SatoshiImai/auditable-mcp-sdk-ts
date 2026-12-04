@@ -226,6 +226,7 @@ export class AmcpSession {
   /** @internal */ readonly _numbering: SessionNumbering;
   /** @internal */ readonly _origin: string | undefined;
   /** @internal */ readonly _specVersion: EmittedSpecVersion;
+  #retrieved = false;
 
   /**
    * Bind the session to a transport, its audit session id, id/time deps, and optional L2 signer.
@@ -404,6 +405,10 @@ export class AmcpSession {
     if (this._origin === undefined) {
       throw new AmcpUsageError('a retrieval belongs to a read, whose session carries an origin (§6.3)');
     }
+    if (this.#retrieved) {
+      throw new AmcpUsageError('a read holds one retrieval (§6.3)');
+    }
+    this.#retrieved = true;
     const target = targetResourceSchema.parse(targetResource);
     const retrieval = new AuditedRetrieval(
       this,
@@ -648,6 +653,15 @@ export class AuditedAction implements AsyncDisposable {
 /** The retrieval of an audited read (§6.6): an audited action whose success reports what it served. */
 export class AuditedRetrieval extends AuditedAction {
   /**
+   * A retrieval succeeds only by `served`, whose items its success outcome reports (§6.6).
+   *
+   * @throws {AmcpUsageError} Always: call `served(items)` instead.
+   */
+  override succeeded(): void {
+    throw new AmcpUsageError('a retrieval succeeds by served(items), which reports what it served (§6.6)');
+  }
+
+  /**
    * Record the content items the read serves, in the order its result carries them, and mark the retrieval
    * successful. Without this call the disposer fails closed with `failed`.
    *
@@ -656,7 +670,7 @@ export class AuditedRetrieval extends AuditedAction {
    */
   served<T extends ContentItem>(items: T[]): T[] {
     this._setContents(contentEntries(items));
-    this.succeeded();
+    super.succeeded();
     return items;
   }
 }

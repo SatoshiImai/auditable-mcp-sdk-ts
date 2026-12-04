@@ -154,15 +154,37 @@ export interface SignerTracker {
 export interface OpenSession {
   sessionId: string;
   signers?: SignerTracker;
+  /** For a read whose retrieval was not sealed yet, the `origin` the host sent with it (§6.3). */
+  origin?: string;
 }
 
 /** A session's state rebuilt from the records sealed in it, for a session that outlives a restart. */
-function restoredSession(sessionId: string, records: readonly SealedRecord[], specVersion: string): Session {
-  const session: Session = { decided: new Map(), received: new Map(), accepted: new Set(), terminal: new Map() };
+function restoredSession(
+  sessionId: string,
+  records: readonly SealedRecord[],
+  specVersion: string,
+  origin: string | undefined,
+): Session {
+  // A read's `origin`, its one retrieval, and the contents its success reported are on its sealed records (§6.3).
+  const sealedOrigin = records
+    .map((record) => record.event)
+    .find((event) => event[fields.SESSION_ID] === sessionId && typeof event[fields.ORIGIN] === 'string');
+  const session: Session = {
+    origin: (sealedOrigin?.[fields.ORIGIN] as string | undefined) ?? origin,
+    retrieval: sealedOrigin === undefined ? undefined : eventId(sealedOrigin),
+    decided: new Map(),
+    received: new Map(),
+    accepted: new Set(),
+    terminal: new Map(),
+  };
   for (const record of records) {
     const event = record.event;
     if (event[fields.SESSION_ID] !== sessionId || event[fields.SPEC_VERSION] !== specVersion) {
       continue;
+    }
+    const contents = event[fields.CONTENTS];
+    if (event[fields.OUTCOME] === Outcome.SUCCESS && Array.isArray(contents)) {
+      session.contents = contents;
     }
     const keyId = event[fields.KEY_ID];
     const signerSeq = event[fields.SIGNER_SEQ];
@@ -327,10 +349,11 @@ export class AuditHost implements AuditEndpoint {
     }
     const open = new Set<string>();
     for (const entry of options.openSessions ?? []) {
-      const { sessionId, signers } = typeof entry === 'string' ? { sessionId: entry, signers: undefined } : entry;
+      const { sessionId, signers, origin } =
+        typeof entry === 'string' ? { sessionId: entry, signers: undefined, origin: undefined } : entry;
       open.add(sessionId);
       host.#issued.add(sessionId);
-      const session = restoredSession(sessionId, records, host.#specVersion);
+      const session = restoredSession(sessionId, records, host.#specVersion, origin);
       for (const [keyId, values] of Object.entries(signers?.decided ?? {})) {
         const decided = session.decided.get(keyId) ?? new Set<number>();
         for (const value of values) decided.add(value);
