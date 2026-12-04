@@ -58,6 +58,7 @@ import {
   type PerRequestResponseMode,
   PROTOCOL_VERSION_META_KEY,
   ProtocolError,
+  type ReadResourceResult,
   readRequestBody,
   Server,
   type ServerContext,
@@ -79,6 +80,7 @@ import {
   ROUND_TOKEN_PREFIX,
 } from './affinity';
 import {
+  AUDITED_METHODS,
   CANCELLED_METHOD,
   DEFAULT_REQUEST_TIMEOUT_MS,
   type JsonRpcFrame,
@@ -88,6 +90,7 @@ import {
   McpBindingError,
   type McpTransport,
   NO_OPEN_ROUND_MESSAGE,
+  RESOURCES_READ_METHOD,
   TOOLS_CALL_METHOD,
 } from './seam';
 
@@ -109,6 +112,8 @@ const REGISTRY_FULL_MESSAGE = 'this instance holds as many audited calls as it m
 const CONNECTION_CLOSED_MESSAGE = 'the audited call ended before it answered this request';
 const UNEXPECTED_RESULT_MESSAGE =
   'the tool answered tools/call with neither a CallToolResult nor an InputRequiredResult';
+const UNEXPECTED_READ_RESULT_MESSAGE =
+  'the tool answered resources/read with neither a ReadResourceResult nor an InputRequiredResult';
 
 /** The most notifications of one request queued for delivery; beyond it they are dropped, and logged. */
 export const MAX_QUEUED_NOTIFICATIONS = 256;
@@ -800,14 +805,31 @@ function errorFrame(id: string | number | null, code: number, message: string): 
 
 /** The result of a held call's answer, typed as the official `tools/call` handler returns it. */
 function toolsCallResult(frame: JsonRpcFrame): CallToolResult | InputRequiredResult {
-  if (frame.error !== undefined) {
-    throw new ProtocolError(frame.error.code, frame.error.message, frame.error.data);
-  }
-  const result = frame.result;
+  const result = heldResult(frame);
   if (isInputRequiredResult(result) || isCallToolResult(result)) {
     return result;
   }
   throw new ProtocolError(INTERNAL_ERROR, UNEXPECTED_RESULT_MESSAGE);
+}
+
+/** The result of a held read's answer, typed as the official `resources/read` handler returns it. */
+function readResourceResult(frame: JsonRpcFrame): ReadResourceResult | InputRequiredResult {
+  const result = heldResult(frame);
+  if (isInputRequiredResult(result)) {
+    return result;
+  }
+  if (isObject(result) && Array.isArray(result.contents)) {
+    return result as ReadResourceResult;
+  }
+  throw new ProtocolError(INTERNAL_ERROR, UNEXPECTED_READ_RESULT_MESSAGE);
+}
+
+/** A held call's answer, or the error it carries thrown as the official handler throws one. */
+function heldResult(frame: JsonRpcFrame): unknown {
+  if (frame.error !== undefined) {
+    throw new ProtocolError(frame.error.code, frame.error.message, frame.error.data);
+  }
+  return frame.result;
 }
 
 /** One SSE `message` event carrying a JSON-RPC message, as both SDKs write it. */
@@ -998,7 +1020,7 @@ export function createAuditableMcpHandler(
   }
 
   /** Serve a taken-over `tools/call` from its held call, after the official handler validated it. */
-  async function serveTakeover(takeover: Takeover, ctx: ServerContext): Promise<CallToolResult | InputRequiredResult> {
+  async function serveTakeover(takeover: Takeover, ctx: ServerContext): Promise<JsonRpcFrame> {
     const principal = await options.principalOf?.(takeover.request, takeover.authInfo);
     let call: HeldCall;
     let frame = takeover.frame;
@@ -1006,7 +1028,8 @@ export function createAuditableMcpHandler(
       const target = await retryTarget(takeover, principal);
       if (target === undefined) {
         // Answered with the owner's response; this result is discarded.
-        return { content: [] };
+        const discarded = takeover.frame.method === RESOURCES_READ_METHOD ? { contents: [] } : { content: [] };
+        return { jsonrpc: '2.0', id: takeover.frame.id, result: discarded };
       }
       call = target;
       frame = call.resume(takeover.state, frame);
@@ -1053,7 +1076,7 @@ export function createAuditableMcpHandler(
       },
     );
     await delivered;
-    return toolsCallResult(answer);
+    return answer;
   }
 
   /**
@@ -1076,7 +1099,16 @@ export function createAuditableMcpHandler(
         return unavailableServer();
       }
       const server = product instanceof McpServer ? product.server : product;
-      server.setRequestHandler(TOOLS_CALL_METHOD, (_request, handlerCtx) => serveTakeover(takeover, handlerCtx));
+      if (takeover.frame.method === RESOURCES_READ_METHOD) {
+        // An audited read is served through the held connection as a call is (§6.3, §6.4).
+        server.setRequestHandler(RESOURCES_READ_METHOD, async (_request, handlerCtx) =>
+          readResourceResult(await serveTakeover(takeover, handlerCtx)),
+        );
+      } else {
+        server.setRequestHandler(TOOLS_CALL_METHOD, async (_request, handlerCtx) =>
+          toolsCallResult(await serveTakeover(takeover, handlerCtx)),
+        );
+      }
       return product;
     }
     const product = await factory(seam, ctx);
@@ -1149,7 +1181,7 @@ export function createAuditableMcpHandler(
       options.onerror?.(new Error(`Rejected inbound request (${AFFINITY_HEADER}): the header disagrees with the body`));
       return mismatch;
     }
-    if (frame.method !== TOOLS_CALL_METHOD) {
+    if (!AUDITED_METHODS.includes(frame.method as string)) {
       return official.fetch(passOn, requestOptions);
     }
     const sessionId = sessionInBody(frame);
