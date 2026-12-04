@@ -17,6 +17,7 @@
  */
 
 import type { NegotiationResult } from './capability';
+import type { ContentItem } from './content';
 import {
   type AcceptResponse,
   type AttemptResponse,
@@ -95,11 +96,11 @@ export interface AuditEndpoint {
   /** The audit capability this host requires (§6.1). */
   readonly capability: AuditCapability;
 
-  /** Issue a fresh audit session for a call the host audits, and return its id (§6.3). */
-  openSession(sessionId?: string): string;
+  /** Issue a fresh audit session for a call, or with `origin` a read, the host audits; return its id (§6.3). */
+  openSession(sessionId?: string, options?: { origin?: string }): string;
 
-  /** Close an audit session because its call ended (§6.3). */
-  closeSession(sessionId: string): Promise<void>;
+  /** Close an audit session because its call or read ended; a read's `content` is checked (§6.3, §7.7). */
+  closeSession(sessionId: string, content?: readonly ContentItem[]): Promise<void>;
 
   /**
    * Validate and, if durable, seal an attempt; otherwise reject/unavailable (§7.1).

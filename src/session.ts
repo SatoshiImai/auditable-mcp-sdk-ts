@@ -15,18 +15,22 @@
  *   `failed` record, never a silent `success`. The `withAudit` wrapper (with-audit.ts) restores the
  *   automatic success/failed mapping by wrapping the body in try/catch.
  *
- * `AmcpSession` is one audit session - one `tools/call` (§6.3). It binds a transport, the session's
+ * `AmcpSession` is one audit session - one `tools/call`, or one audited `resources/read` (§6.3). It binds a transport, the session's
  * id, id/time sources, and an optional Level-2 signer, and numbers the events it signs from 0 (§7.4).
  * Level 1 and Level 2 emission are identical; Level 2 only adds the signer.
  */
 
 import { hashCanonical } from './canonical';
 import { type Clock, nowIso } from './clock';
+import { type ContentDigest, type ContentItem, contentEntries } from './content';
 import { computeRecordHash, countersignaturePayload } from './hashing';
 import {
   type AcceptResponse,
   type AttemptResponse,
-  auditEventSchema,
+  EMITTED_SPEC_VERSIONS,
+  type EmittedSpecVersion,
+  emittedEventSchema,
+  isEmittedSpecVersion,
   Outcome,
   SESSION_ID_PATTERN,
   SPEC_VERSION,
@@ -220,6 +224,9 @@ export class AmcpSession {
   /** @internal */ readonly _requireCountersign: boolean;
   /** @internal */ readonly _signer: EventSigner | undefined;
   /** @internal */ readonly _numbering: SessionNumbering;
+  /** @internal */ readonly _origin: string | undefined;
+  /** @internal */ readonly _specVersion: EmittedSpecVersion;
+  #retrieved = false;
 
   /**
    * Bind the session to a transport, its audit session id, id/time deps, and optional L2 signer.
@@ -237,6 +244,10 @@ export class AmcpSession {
    *
    * A tool that requires a countersignature performs Polluted Stop at either level (§7.2): the
    * countersignature binds the host-assigned fields to `record_hash` and no further.
+   *
+   * `origin` is set for a read's session: the session of the call whose result named the resource, as the host
+   * sent it (§6.3); its retrieval carries it. `specVersion` is the version the host issued the session under
+   * (§6.3); a binding fixed at 0.4 passes that, and a 0.4 session has no retrievals.
    */
   constructor(
     transport: AuditTransport,
@@ -247,6 +258,8 @@ export class AmcpSession {
       pollutedStop?: boolean;
       countersignatureVerifier?: CountersignatureVerifier;
       requireCountersign?: boolean;
+      origin?: string;
+      specVersion?: EmittedSpecVersion;
     } = {},
   ) {
     // Every event carries the session id and the host refuses one off the pattern (§6.3); checked here so
@@ -257,6 +270,27 @@ export class AmcpSession {
           'not the nil UUID - the one the host issued (McpAuditCall.sessionId) or one from newSessionId() (§6.3)',
       );
     }
+    const origin = options.origin;
+    if (
+      origin !== undefined &&
+      (typeof origin !== 'string' || !SESSION_ID_REGEX.test(origin) || origin === sessionId)
+    ) {
+      throw new AmcpUsageError(
+        `origin ${JSON.stringify(origin)} is not the session of another call: it must be a lowercase, non-nil UUID ` +
+          "other than the read's own session (§6.3)",
+      );
+    }
+    const specVersion = options.specVersion ?? SPEC_VERSION;
+    if (!isEmittedSpecVersion(specVersion)) {
+      throw new Error(
+        `${JSON.stringify(specVersion)} is not a version this SDK emits (${EMITTED_SPEC_VERSIONS.join(', ')})`,
+      );
+    }
+    if (origin !== undefined && specVersion !== SPEC_VERSION) {
+      throw new Error(`a read is audited under ${SPEC_VERSION}, not ${specVersion} (§6.6)`);
+    }
+    this._origin = origin;
+    this._specVersion = specVersion;
     this._transport = transport;
     this._sessionId = sessionId;
     this._signer = options.signer;
@@ -285,6 +319,16 @@ export class AmcpSession {
   /** The audit session every event of this call carries (§6.3). */
   get sessionId(): string {
     return this._sessionId;
+  }
+
+  /** For a read's session, the session of the call whose result named the resource (§6.3). */
+  get origin(): string | undefined {
+    return this._origin;
+  }
+
+  /** The version every event of this session carries (§6.3). */
+  get specVersion(): EmittedSpecVersion {
+    return this._specVersion;
   }
 
   /** @internal Sign the event under Level 2, or return it unchanged under Level 1. */
@@ -336,7 +380,56 @@ export class AmcpSession {
     options: ActionOptions,
   ): Promise<AuditedAction> {
     const target = targetResourceSchema.parse(targetResource);
-    const action = new AuditedAction(this, this._deps.newId(), actionType, target, options);
+    return this._acquire(new AuditedAction(this, this._deps.newId(), actionType, target, options));
+  }
+
+  /**
+   * Acquire the audited retrieval of a read (§6.6): serving the content is the operation.
+   *
+   * The attempt carries the session's `origin` and is sent before the body runs; the body reads the content and
+   * hands the items it serves to `served`, which also marks the operation successful, so the success outcome
+   * reports each item's digest and size in order. A retrieval does not mutate. A read holds one retrieval (§6.3).
+   *
+   * @throws {AmcpUsageError} The session is not a read's: it carries no `origin`.
+   * @throws {AmcpAbortedError} If the host does not accept, or the Polluted Stop check fails.
+   */
+  async retrieval(
+    targetResource: TargetResource | Record<string, unknown>,
+    options: {
+      egress?: boolean;
+      disclose?: Record<string, unknown>;
+      commitSalted?: Record<string, unknown>;
+      actionType?: string;
+    } = {},
+  ): Promise<AuditedRetrieval> {
+    if (this._origin === undefined) {
+      throw new AmcpUsageError('a retrieval belongs to a read, whose session carries an origin (§6.3)');
+    }
+    if (this.#retrieved) {
+      throw new AmcpUsageError('a read holds one retrieval (§6.3)');
+    }
+    this.#retrieved = true;
+    const target = targetResourceSchema.parse(targetResource);
+    const retrieval = new AuditedRetrieval(
+      this,
+      this._deps.newId(),
+      options.actionType ?? 'resources.read',
+      target,
+      {
+        mutates: false,
+        egress: options.egress ?? false,
+        disclose: options.disclose,
+        commitSalted: options.commitSalted,
+      },
+      this._origin,
+    );
+    return this._acquire(retrieval);
+  }
+
+  /** @internal Emit the attempt, await accept, run Polluted Stop; abort and throw unless cleared. */
+  async _acquire<A extends AuditedAction>(action: A): Promise<A> {
+    const actionType = action._actionType;
+    const target = action._target;
 
     let attempt: Record<string, unknown>;
     let response: AttemptResponse;
@@ -428,6 +521,8 @@ export class AmcpSession {
 
 /** One audited operation as an async-disposable resource (see the module docstring). */
 export class AuditedAction implements AsyncDisposable {
+  /** @internal */ readonly _actionType: string;
+  /** @internal */ readonly _target: TargetResource;
   /** The host-assigned accept once acquired; null while unaccepted. */
   accept: AcceptResponse | null = null;
 
@@ -439,15 +534,27 @@ export class AuditedAction implements AsyncDisposable {
   readonly #commitHash: string | undefined;
   readonly #disclosure: string | undefined;
   readonly #saltedHash: string | undefined;
+  readonly #origin: string | undefined;
+  #contents: ContentDigest[] | undefined;
   #outcome: 'success' | 'failed' | undefined;
   #finished = false;
 
   /** @internal Constructed by {@link AmcpSession.action}; not part of the public API. */
-  constructor(session: AmcpSession, id: string, actionType: string, target: TargetResource, options: ActionOptions) {
+  constructor(
+    session: AmcpSession,
+    id: string,
+    actionType: string,
+    target: TargetResource,
+    options: ActionOptions,
+    origin?: string,
+  ) {
     this.#session = session;
     this.#id = id;
     this.#actionType = actionType;
     this.#target = target;
+    this._actionType = actionType;
+    this._target = target;
+    this.#origin = origin;
     this.#options = options;
     this.#commitHash = options.commit !== undefined ? hashCanonical(options.commit) : undefined;
     // One salt per operation: the attempt and the outcome carry the same salted hash (§4.3).
@@ -506,9 +613,16 @@ export class AuditedAction implements AsyncDisposable {
 
   /** @internal Build and stamp the wire event for `outcome`, reusing the shared correlation id. */
   async _build(outcome: Outcome, signerSeq?: number, reason?: string): Promise<Record<string, unknown>> {
-    const event = auditEventSchema.parse({
+    const retrieval: Record<string, unknown> = {};
+    if (this.#origin !== undefined) {
+      retrieval.origin = this.#origin;
+      if (outcome === Outcome.SUCCESS) {
+        retrieval.contents = this.#contents;
+      }
+    }
+    const event = emittedEventSchema(this.#session._specVersion).parse({
       id: this.#id,
-      spec_version: SPEC_VERSION,
+      spec_version: this.#session._specVersion,
       ts: this.#session._deps.now(),
       session_id: this.#session._sessionId,
       action_type: this.#actionType,
@@ -520,6 +634,7 @@ export class AuditedAction implements AsyncDisposable {
       action_context: this.#options.disclose,
       action_context_hash: this.#commitHash,
       action_context_salted_hash: this.#saltedHash,
+      ...retrieval,
     });
     return this.#session._stamp(toWire(event as Record<string, unknown>), signerSeq);
   }
@@ -527,5 +642,35 @@ export class AuditedAction implements AsyncDisposable {
   /** @internal Record the host accept after a cleared acquisition. */
   _markAccepted(response: AcceptResponse): void {
     this.accept = response;
+  }
+
+  /** @internal Set the `contents` a retrieval's success outcome reports (§6.6). */
+  _setContents(contents: ContentDigest[]): void {
+    this.#contents = contents;
+  }
+}
+
+/** The retrieval of an audited read (§6.6): an audited action whose success reports what it served. */
+export class AuditedRetrieval extends AuditedAction {
+  /**
+   * A retrieval succeeds only by `served`, whose items its success outcome reports (§6.6).
+   *
+   * @throws {AmcpUsageError} Always: call `served(items)` instead.
+   */
+  override succeeded(): void {
+    throw new AmcpUsageError('a retrieval succeeds by served(items), which reports what it served (§6.6)');
+  }
+
+  /**
+   * Record the content items the read serves, in the order its result carries them, and mark the retrieval
+   * successful. Without this call the disposer fails closed with `failed`.
+   *
+   * @returns The same items, to return from the read.
+   * @throws Error An item carries neither a `text` nor a `blob` string (§6.6).
+   */
+  served<T extends ContentItem>(items: T[]): T[] {
+    this._setContents(contentEntries(items));
+    super.succeeded();
+    return items;
   }
 }

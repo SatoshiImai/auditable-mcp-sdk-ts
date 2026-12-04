@@ -16,6 +16,7 @@
 
 import { canonicalize, hasUnsafeNumber, sha256Hex } from './canonical';
 import { type Clock, SystemClock } from './clock';
+import { type ContentItem, contentEntries } from './content';
 import * as fields from './fields';
 import { countersignaturePayload } from './hashing';
 import { Ledger, type SealedRecord } from './ledger';
@@ -24,10 +25,15 @@ import {
   type AuditCapability,
   auditCapabilitySchema,
   Countersign,
+  EMITTED_SPEC_VERSIONS,
+  type EmittedSpecVersion,
   firstValidationError,
+  isEmittedSpecVersion,
+  KNOWN_SPEC_VERSIONS,
   Level,
   Outcome,
   type RejectReason,
+  SESSION_ID_PATTERN,
   SPEC_VERSION,
 } from './models';
 import { Mutex } from './mutex';
@@ -113,15 +119,21 @@ function digestOf(event: Record<string, unknown>): string {
   return sha256Hex(canonicalize(event));
 }
 
+const SESSION_ID_REGEX = new RegExp(SESSION_ID_PATTERN);
+
 /**
- * One audit session: one tools/call (§6.3).
+ * One audit session: one tools/call, or one read (§6.3).
  *
  * Per key, `decided` is the set of `signer_seq` values the host reached a decision on (the replay
  * window, the whole session) and `received` the highest it received with a verifying signature (the gap
  * bound) (§7.4). `terminal` holds, per operation `id`, the digest of the one outcome sealed for it
- * (§7.2).
+ * (§7.2). A read's session holds the `origin` the host sent, the id of its one retrieval, and the `contents` its
+ * sealed `success` reported (§6.3, §7.7).
  */
 interface Session {
+  readonly origin?: string | undefined;
+  retrieval?: string | undefined;
+  contents?: unknown[] | undefined;
   readonly decided: Map<string, Set<number>>;
   readonly received: Map<string, number>;
   readonly accepted: Set<string>;
@@ -142,15 +154,37 @@ export interface SignerTracker {
 export interface OpenSession {
   sessionId: string;
   signers?: SignerTracker;
+  /** For a read whose retrieval was not sealed yet, the `origin` the host sent with it (§6.3). */
+  origin?: string;
 }
 
 /** A session's state rebuilt from the records sealed in it, for a session that outlives a restart. */
-function restoredSession(sessionId: string, records: readonly SealedRecord[]): Session {
-  const session: Session = { decided: new Map(), received: new Map(), accepted: new Set(), terminal: new Map() };
+function restoredSession(
+  sessionId: string,
+  records: readonly SealedRecord[],
+  specVersion: string,
+  origin: string | undefined,
+): Session {
+  // A read's `origin`, its one retrieval, and the contents its success reported are on its sealed records (§6.3).
+  const sealedOrigin = records
+    .map((record) => record.event)
+    .find((event) => event[fields.SESSION_ID] === sessionId && typeof event[fields.ORIGIN] === 'string');
+  const session: Session = {
+    origin: (sealedOrigin?.[fields.ORIGIN] as string | undefined) ?? origin,
+    retrieval: sealedOrigin === undefined ? undefined : eventId(sealedOrigin),
+    decided: new Map(),
+    received: new Map(),
+    accepted: new Set(),
+    terminal: new Map(),
+  };
   for (const record of records) {
     const event = record.event;
-    if (event[fields.SESSION_ID] !== sessionId || event[fields.SPEC_VERSION] !== SPEC_VERSION) {
+    if (event[fields.SESSION_ID] !== sessionId || event[fields.SPEC_VERSION] !== specVersion) {
       continue;
+    }
+    const contents = event[fields.CONTENTS];
+    if (event[fields.OUTCOME] === Outcome.SUCCESS && Array.isArray(contents)) {
+      session.contents = contents;
     }
     const keyId = event[fields.KEY_ID];
     const signerSeq = event[fields.SIGNER_SEQ];
@@ -169,6 +203,25 @@ function restoredSession(sessionId: string, records: readonly SealedRecord[]): S
   return session;
 }
 
+/** Why an event's `origin` makes it a replay (§6.3, §7.1 step 4a), or null. */
+function originReason(event: Record<string, unknown>, session: Session): string | null {
+  if (!(fields.ORIGIN in event)) {
+    return null;
+  }
+  if (session.origin === undefined || event[fields.ORIGIN] !== session.origin) {
+    return 'origin: not the origin the host sent with the session';
+  }
+  if (session.retrieval !== undefined && session.retrieval !== eventId(event)) {
+    return 'origin: a second retrieval attempt in the read';
+  }
+  return null;
+}
+
+/** A published version's place in order, -1 for one this SDK does not know (§11.4). */
+function versionRank(version: unknown): number {
+  return (KNOWN_SPEC_VERSIONS as readonly unknown[]).indexOf(version);
+}
+
 function acceptOf(record: SealedRecord): AttemptResponse {
   return accept(record.seq, record.record_hash, record.host_ts, record.previous_hash, {
     hostSignature: record.host_signature,
@@ -185,6 +238,7 @@ export class AuditHost implements AuditEndpoint {
   readonly #partition: string;
   readonly #logId: string;
   readonly #capability: AuditCapability;
+  readonly #specVersion: EmittedSpecVersion;
   readonly #ledger: Ledger;
   readonly #verifier: SignatureVerifier | undefined;
   readonly #countersigner: Countersigner | undefined;
@@ -239,6 +293,11 @@ export class AuditHost implements AuditEndpoint {
     if (resolved.countersign === Countersign.NONE && options.countersigner !== undefined) {
       throw new Error('a host declaring countersign "none" must not hold a Countersigner');
     }
+    // The version of every session this host issues (§6.3): the current one, or 0.4 for a binding fixed there.
+    if (!isEmittedSpecVersion(resolved.spec_version)) {
+      throw new Error(`a host issues sessions under ${EMITTED_SPEC_VERSIONS.join(', ')}, not ${resolved.spec_version}`);
+    }
+    this.#specVersion = resolved.spec_version;
     this.#partition = partition;
     this.#logId = options.logId ?? partition;
     this.#capability = resolved;
@@ -279,6 +338,7 @@ export class AuditHost implements AuditEndpoint {
   ): Promise<AuditHost> {
     const host = new AuditHost(partition, capability, options);
     const records = await options.repository.readAll(partition);
+    host.#checkPartitionVersions(records, options.openSessions ?? []);
     host.#ledger.resumeFrom(records.length > 0 ? (records[records.length - 1] ?? null) : null);
     for (const record of records) {
       host.#remember(record);
@@ -289,10 +349,11 @@ export class AuditHost implements AuditEndpoint {
     }
     const open = new Set<string>();
     for (const entry of options.openSessions ?? []) {
-      const { sessionId, signers } = typeof entry === 'string' ? { sessionId: entry, signers: undefined } : entry;
+      const { sessionId, signers, origin } =
+        typeof entry === 'string' ? { sessionId: entry, signers: undefined, origin: undefined } : entry;
       open.add(sessionId);
       host.#issued.add(sessionId);
-      const session = restoredSession(sessionId, records);
+      const session = restoredSession(sessionId, records, host.#specVersion, origin);
       for (const [keyId, values] of Object.entries(signers?.decided ?? {})) {
         const decided = session.decided.get(keyId) ?? new Set<number>();
         for (const value of values) decided.add(value);
@@ -307,13 +368,42 @@ export class AuditHost implements AuditEndpoint {
     return host;
   }
 
+  /**
+   * Refuse to continue a partition whose versions this host would move backwards (§6.3).
+   *
+   * A partition's versions only move forward: no session is recorded into a partition holding a session of a later
+   * version, and none of a later version while a session of an earlier one can still have a record sealed. Resuming
+   * ends every session but `openSessions`, so only those can still be sealed into.
+   *
+   * @throws {Error} The partition holds a record of a later version than this host's, or a session left open holds a
+   *   record of another version.
+   */
+  #checkPartitionVersions(records: readonly SealedRecord[], openSessions: Iterable<string | OpenSession>): void {
+    const rank = versionRank(this.#specVersion);
+    const openIds = new Set([...openSessions].map((entry) => (typeof entry === 'string' ? entry : entry.sessionId)));
+    for (const record of records) {
+      const version = record.event[fields.SPEC_VERSION];
+      if (versionRank(version) > rank) {
+        throw new Error(
+          `partition ${this.#partition} holds a session of ${String(version)}, later than this host's ${this.#specVersion} (§6.3)`,
+        );
+      }
+      const sessionId = record.event[fields.SESSION_ID];
+      if (typeof sessionId === 'string' && openIds.has(sessionId) && version !== this.#specVersion) {
+        throw new Error(
+          `session ${sessionId} of ${String(version)} is left open in a partition this host records ${this.#specVersion} into (§6.3)`,
+        );
+      }
+    }
+  }
+
   /** Record every persisted attempt left without a terminal outcome as unresolved (§6.3), outside `open`. */
   #flagUnresolved(records: readonly SealedRecord[], open: ReadonlySet<string>): void {
     const openAttempts = new Map<string, string>();
     for (const record of records) {
       const event = record.event;
       const sessionId = event[fields.SESSION_ID];
-      if (typeof sessionId !== 'string' || event[fields.SPEC_VERSION] !== SPEC_VERSION || open.has(sessionId)) {
+      if (typeof sessionId !== 'string' || !isEmittedSpecVersion(event[fields.SPEC_VERSION]) || open.has(sessionId)) {
         continue;
       }
       const id = String(event[fields.ID]);
@@ -331,6 +421,11 @@ export class AuditHost implements AuditEndpoint {
 
   get capability(): AuditCapability {
     return this.#capability;
+  }
+
+  /** The version of every session this host issues (§6.3). */
+  get specVersion(): EmittedSpecVersion {
+    return this.#specVersion;
   }
 
   /** The name this host's countersignatures give the partition's chain (§7.1). */
@@ -369,32 +464,55 @@ export class AuditHost implements AuditEndpoint {
   }
 
   /**
-   * Issue a fresh audit session for a call this host audits (§6.3).
+   * Issue a fresh audit session for a call, or with `origin` a read, this host audits (§6.3).
    *
    * @param sessionId The id to issue. A host mints its own when omitted; a tool acting as its own host
    *   in the degraded posture (§6.2) passes the one it minted for the call.
-   * @returns The session id, to send with the call.
+   * @param options.origin For a read, the session of the call from whose result the host took the URI (§6.3).
+   *   The binding sends it with the session's id.
+   * @returns The session id, to send with the call or the read.
    * @throws {Error} The id was already issued, even for a session that has since ended. §6.3 requires one
-   *   that was never issued before, and reusing one would let one call's events stand for another's.
+   *   that was never issued before, and reusing one would let one call's events stand for another's. Or
+   *   `origin` is not another session's id, or this host issues 0.4 sessions, which audit no reads.
    */
-  openSession(sessionId?: string): string {
+  openSession(sessionId?: string, options: { origin?: string } = {}): string {
     const issued = sessionId ?? globalThis.crypto.randomUUID();
     if (this.#issued.has(issued)) {
       throw new Error(`audit session ${issued} was already issued (§6.3)`);
     }
+    const origin = options.origin;
+    if (origin !== undefined) {
+      if (!SESSION_ID_REGEX.test(origin) || origin === issued) {
+        throw new Error(`origin ${JSON.stringify(origin)} is not the session of another call (§6.3)`);
+      }
+      if (this.#specVersion !== SPEC_VERSION) {
+        throw new Error(`a read is audited under ${SPEC_VERSION}, not ${this.#specVersion} (§6.2)`);
+      }
+    }
     this.#issued.add(issued);
-    this.#sessions.set(issued, { decided: new Map(), received: new Map(), accepted: new Set(), terminal: new Map() });
+    this.#sessions.set(issued, {
+      origin,
+      decided: new Map(),
+      received: new Map(),
+      accepted: new Set(),
+      terminal: new Map(),
+    });
     return issued;
   }
 
   /**
-   * Close an audit session because its call ended (§6.3).
+   * Close an audit session because its call or its read ended (§6.3).
    *
    * Every outcome of the session has been delivered by then (§6), so an attempt this host accepted that
    * has no sealed terminal outcome was never resolved; it is recorded `unresolved-attempt`. The session
    * accepts nothing further.
+   *
+   * For a read, `content` is the content items its final result delivered, an empty array when it ended with
+   * none, compared with the sealed `success` retrieval outcome: a difference, or content with no sealed `success`,
+   * is recorded `content-mismatch` (§7.7). A refused read that delivered nothing records nothing. Omitted, no
+   * check is made, as by the host a tool provides for itself in the degraded posture, which receives no content.
    */
-  async closeSession(sessionId: string): Promise<void> {
+  async closeSession(sessionId: string, content?: readonly ContentItem[]): Promise<void> {
     await this.#lock.run(async () => {
       const session = this.#sessions.get(sessionId);
       if (session === undefined) {
@@ -404,7 +522,35 @@ export class AuditHost implements AuditEndpoint {
       for (const id of [...session.accepted].filter((accepted) => !session.terminal.has(accepted)).sort()) {
         this.#flag(id, reasons.UNRESOLVED_ATTEMPT, `call ended with attempt ${id} unresolved`);
       }
+      if (session.origin !== undefined && content !== undefined) {
+        this.#checkContent(sessionId, session, content);
+      }
     });
+  }
+
+  /** Compare what a read delivered with its sealed `success` retrieval outcome (§7.7). */
+  #checkContent(sessionId: string, session: Session, content: readonly ContentItem[]): void {
+    if (content.length === 0 && session.contents === undefined) {
+      return;
+    }
+    if (session.contents === undefined) {
+      this.#flag(sessionId, reasons.CONTENT_MISMATCH, 'content arrived with no sealed success retrieval outcome');
+      return;
+    }
+    let received: { hash: string; size: number }[];
+    try {
+      received = contentEntries(content);
+    } catch (error) {
+      this.#flag(sessionId, reasons.CONTENT_MISMATCH, error instanceof Error ? error.message : String(error));
+      return;
+    }
+    const sealed = session.contents.map((entry) => {
+      const { hash, size } = (entry ?? {}) as { hash?: unknown; size?: unknown };
+      return { hash, size };
+    });
+    if (canonicalize(received) !== canonicalize(sealed)) {
+      this.#flag(sessionId, reasons.CONTENT_MISMATCH, 'the content differs from the sealed retrieval outcome');
+    }
   }
 
   /** Hold an audit session open for the span of one call (§6.3). */
@@ -595,7 +741,7 @@ export class AuditHost implements AuditEndpoint {
 
   /** Structure, the canonicalization domain, and the session (§7.1 steps 1 and 2). */
   #admit(event: Record<string, unknown>, expected: string | undefined, attempt: boolean): Session | RejectReason {
-    const error = firstValidationError(event);
+    const error = firstValidationError(event, this.#specVersion);
     if (error !== null) {
       this.#flag(eventId(event), reasons.SCHEMA_INVALID, error);
       return reasons.SCHEMA_INVALID;
@@ -679,10 +825,22 @@ export class AuditHost implements AuditEndpoint {
       this.#flag(id, reasons.REPLAY_DETECTED, 'the operation already has a sealed outcome');
       return reject(reasons.REPLAY_DETECTED);
     }
+    // §6.3, §7.1 step 4a: an origin other than the one the host sent, an origin in a call's session, and a second
+    // retrieval in one read are replays.
+    const wrongOrigin = originReason(event, session);
+    if (wrongOrigin !== null) {
+      this.#rejectedIds.add(id);
+      this.#decide(event, session);
+      this.#flag(id, reasons.REPLAY_DETECTED, wrongOrigin);
+      return reject(reasons.REPLAY_DETECTED);
+    }
     const replay = this.#checkReplay(event, session);
     if (replay !== null) {
       this.#rejectedIds.add(id);
       this.#decide(event, session);
+      if (fields.ORIGIN in event) {
+        session.retrieval = id;
+      }
       return reject(replay);
     }
     if (!this.persistenceAvailable) {
@@ -696,6 +854,9 @@ export class AuditHost implements AuditEndpoint {
     }
     this.#decide(event, session);
     session.accepted.add(id);
+    if (fields.ORIGIN in event) {
+      session.retrieval = id;
+    }
     // Verifiable Accept (§7.1): the host-assigned fields the tool needs for Polluted Stop, and the
     // countersignature where the host countersigns.
     return acceptOf(record);
@@ -763,6 +924,16 @@ export class AuditHost implements AuditEndpoint {
       return OutcomeDisposition.REFUSED;
     }
     const correlated = session.accepted.has(id);
+    // §6.3: an outcome of a sealed attempt carries that attempt's origin, and one without a sealed attempt passes
+    // the attempt's origin checks, except an aborted outcome, which records a refusal (§7.2).
+    const wrongOrigin = correlated
+      ? event[fields.ORIGIN] !== (id === session.retrieval ? session.origin : undefined)
+      : outcome !== Outcome.ABORTED && originReason(event, session) !== null;
+    if (wrongOrigin) {
+      this.#decide(event, session);
+      this.#flag(id, reasons.REPLAY_DETECTED, 'origin: not that of the sealed attempt or the session');
+      return OutcomeDisposition.REFUSED;
+    }
     // §7.2: a success or failed outcome with no accepted attempt is not sealed. Both never-accepted and
     // post-reject orphans roll up to orphaned-outcome; the distinction is a Tier-2 detail.
     if (!correlated && outcome !== Outcome.ABORTED) {
@@ -784,6 +955,10 @@ export class AuditHost implements AuditEndpoint {
     }
     this.#decide(event, session);
     session.terminal.set(id, digest);
+    const contents = event[fields.CONTENTS];
+    if (outcome === Outcome.SUCCESS && Array.isArray(contents)) {
+      session.contents = contents;
+    }
     return OutcomeDisposition.SEALED;
   }
 }
