@@ -48,6 +48,8 @@ export const ORPHANED_OUTCOME = 'orphaned-outcome';
 // Recorded by the host, which observes a call's end; a verifier reading a ledger cannot produce it (§6.3).
 export const UNRESOLVED_ATTEMPT = 'unresolved-attempt';
 export const UNREPORTED_EGRESS = 'unreported-egress';
+// Recorded by the host, which compares the content a read delivered with its sealed retrieval (§7.7).
+export const CONTENT_MISMATCH = 'content-mismatch';
 
 // Every Tier-1 code, across the three §7.6 spaces. The host's local anomaly `kind` is always one of
 // these constants (never a free string), so the type catches a non-Tier-1 kind at compile time.
@@ -70,4 +72,5 @@ export type Tier1Code =
   | typeof SIGNER_SEQ_GAP
   | typeof ORPHANED_OUTCOME
   | typeof UNRESOLVED_ATTEMPT
-  | typeof UNREPORTED_EGRESS;
+  | typeof UNREPORTED_EGRESS
+  | typeof CONTENT_MISMATCH;

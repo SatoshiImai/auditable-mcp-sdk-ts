@@ -33,6 +33,7 @@
 
 import type { NegotiationResult } from '../capability';
 import { NegotiationOutcome, negotiate } from '../capability';
+import type { ContentItem } from '../content';
 import * as fields from '../fields';
 import {
   type AttemptResponse,
@@ -41,6 +42,7 @@ import {
   auditRequestMetaSchema,
   EXTENSION_ID,
   Outcome,
+  SPEC_VERSION,
   Status,
 } from '../models';
 import { newSessionId, SessionNumbering } from '../session';
@@ -52,6 +54,11 @@ import { capabilityOf, declareInto, type WithExtensions } from './declaration';
 export const ATTEMPT_METHOD = 'audit/attempt';
 export const OUTCOME_METHOD = 'audit/outcome';
 export const TOOLS_CALL_METHOD = 'tools/call';
+export const RESOURCES_READ_METHOD = 'resources/read';
+/** The requests an audit session can ride: a call, and a read of a resource a call's result linked (§6.3). */
+export const AUDITED_METHODS: readonly string[] = [TOOLS_CALL_METHOD, RESOURCES_READ_METHOD];
+/** A content item of a tool result that names a resource by its URI (MCP `resource_link`). */
+const RESOURCE_LINK_TYPE = 'resource_link';
 export const CANCELLED_METHOD = 'notifications/cancelled';
 export const INITIALIZE_METHOD = 'initialize';
 export const DISCOVER_METHOD = 'server/discover';
@@ -498,6 +505,8 @@ interface Round {
 interface ToolSession {
   readonly sessionId: string;
   readonly hostCapability: AuditCapability | undefined;
+  /** For a read: the session of the call whose result linked the resource, as the host sent it (§6.3). */
+  readonly origin: string | undefined;
   readonly numbering: SessionNumbering;
   negotiation: NegotiationResult | undefined;
   /** Requests carrying the session that are in flight on this connection. */
@@ -512,6 +521,8 @@ interface ToolCall {
   readonly hostCapability: AuditCapability | undefined;
   /** The session the host issued with the call, if it issued one (§6.3). */
   readonly session: ToolSession | undefined;
+  /** A read without an `origin`, or a call with one: unnegotiated, whatever the declarations (§6.2). */
+  readonly originMisplaced: boolean;
   /** The session this tool issues for itself when the call is not negotiated (§6.2, §6.3). */
   readonly ownSessionId: string;
   readonly taskAugmented: boolean;
@@ -568,6 +579,17 @@ export class McpAuditCall implements AuditTransport {
   }
 
   /**
+   * For an audit-negotiated read, the session of the call whose result linked the resource (§6.3).
+   *
+   * `AmcpSession` takes it as its `origin`, and the read's retrieval carries it (§6.6). Undefined for a call, and
+   * for a read the host did not audit; a tool that records such a read in the degraded posture takes the origin
+   * from its own record of the URIs it returned (§6.2).
+   */
+  get origin(): string | undefined {
+    return this.#call.negotiated && this.#call.session !== undefined ? this.#call.session.origin : undefined;
+  }
+
+  /**
    * The call's `signer_seq` numbering (§7.4): one object for every request carrying the call's session,
    * so every `AmcpSession` over this call numbers one sequence.
    */
@@ -620,7 +642,7 @@ export class McpAuditCall implements AuditTransport {
       return session.negotiation;
     }
     let result = negotiate(this.#call.hostCapability, offered);
-    if (result.negotiated && (session === undefined || this.#call.taskAugmented)) {
+    if (result.negotiated && (session === undefined || this.#call.taskAugmented || this.#call.originMisplaced)) {
       result = { ...result, outcome: NegotiationOutcome.NO_SESSION, negotiated: false };
     }
     if (session !== undefined) {
@@ -891,9 +913,13 @@ export class McpAuditTransport extends FrameSeam {
     call.currentId = frame.id;
     const parsed = auditRequestMetaSchema.safeParse(metaOf(frame.params)[EXTENSION_ID]);
     let responses: Record<string, unknown> = {};
-    if (!parsed.success || parsed.data.session_id !== call.session?.sessionId) {
-      // A retry that does not name this call's session answers none of its attempts, which fails them
-      // closed (§6, §6.4).
+    if (
+      !parsed.success ||
+      parsed.data.session_id !== call.session?.sessionId ||
+      parsed.data.origin !== call.session?.origin
+    ) {
+      // A retry that does not name this call's session, or a read's retry that does not carry its `origin`, answers
+      // none of its attempts, which fails them closed (§6, §6.3, §6.4).
       console.error(`auditable-mcp: a retry of tools/call ${String(call.originalId)} did not carry its audit session`);
     } else {
       responses = parsed.data.responses ?? {};
@@ -935,7 +961,7 @@ export class McpAuditTransport extends FrameSeam {
       this.#handshakeSeen = true;
       return frame;
     }
-    if (isRequest(frame) && frame.method === TOOLS_CALL_METHOD) {
+    if (isRequest(frame) && AUDITED_METHODS.includes(frame.method as string)) {
       return this.#takeCall(frame, extra);
     }
     if (isResponse(frame) && typeof frame.id === 'string' && frame.id.startsWith(ID_PREFIX)) {
@@ -989,7 +1015,11 @@ export class McpAuditTransport extends FrameSeam {
     const meta = metaOf(params);
     const issued = auditRequestMetaSchema.safeParse(meta[EXTENSION_ID]);
     const declared = modern ? capabilityOf(meta[CLIENT_CAPABILITIES_META_KEY]) : this.#handshakeCapability;
-    const session = issued.success ? this.#acquireSession(issued.data.session_id, declared) : undefined;
+    const carriedOrigin = issued.success ? issued.data.origin : undefined;
+    const origin = frame.method === RESOURCES_READ_METHOD ? carriedOrigin : undefined;
+    const originMisplaced =
+      issued.success && (frame.method === RESOURCES_READ_METHOD) === (carriedOrigin === undefined);
+    const session = issued.success ? this.#acquireSession(issued.data.session_id, declared, origin) : undefined;
     this.#forgetCancelled(idKey(frame.id));
     this.#calls.set(idKey(frame.id), {
       originalId: frame.id,
@@ -998,6 +1028,7 @@ export class McpAuditTransport extends FrameSeam {
       session,
       ownSessionId: newSessionId(),
       taskAugmented: isTaskAugmented(params),
+      originMisplaced,
       numbering: session?.numbering ?? new SessionNumbering(),
       ids: new Set([idKey(frame.id)]),
       currentId: frame.id,
@@ -1016,12 +1047,13 @@ export class McpAuditTransport extends FrameSeam {
   }
 
   /** The session a request carries: the one its call's first request opened, or a new one (§6.4). */
-  #acquireSession(sessionId: string, declared: AuditCapability | undefined): ToolSession {
+  #acquireSession(sessionId: string, declared: AuditCapability | undefined, origin: string | undefined): ToolSession {
     let session = this.#sessions.get(sessionId);
     if (session === undefined) {
       session = {
         sessionId,
         hostCapability: declared,
+        origin,
         numbering: new SessionNumbering(),
         negotiation: undefined,
         live: 0,
@@ -1258,6 +1290,9 @@ interface HostCall {
   readonly originalId: string | number;
   readonly params: Record<string, unknown>;
   readonly sessionId: string;
+  readonly method: string;
+  /** For a read: the session of the call whose result linked the resource, sent with every request (§6.3). */
+  readonly origin: string | undefined;
   /** The id the client last sent for this call; its final answer goes out on it. */
   clientId: string | number;
   /** The id the tool answers on: the client's, or a retry this seam sent. */
@@ -1286,6 +1321,21 @@ interface HostCall {
  * names no session, so the endpoint refuses the event as not the call's (§6.3).
  */
 const NO_CALL_IN_FLIGHT = '';
+
+/** This extension's `_meta` member for a request of a call: its session, origin, and answers (§6.3, §6.4). */
+function auditMeta(call: HostCall, responses?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    [fields.SESSION_ID]: call.sessionId,
+    ...(call.origin === undefined ? {} : { [fields.ORIGIN]: call.origin }),
+    ...(responses === undefined ? {} : { [fields.RESPONSES]: responses }),
+  };
+}
+
+/** The content items a read's final result delivered; none for an error or a result without them (§7.7). */
+function contentOf(result: Record<string, unknown> | undefined): ContentItem[] {
+  const contents = result?.contents;
+  return Array.isArray(contents) ? (contents as ContentItem[]) : [];
+}
 
 /** What a round's deadline resolves to, so a race can tell it from a decision. */
 const DEADLINE: unique symbol = Symbol('deadline');
@@ -1338,6 +1388,13 @@ export class McpAuditReceiver extends FrameSeam {
    * forgotten after the request timeout.
    */
   readonly #endedIds = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * The URI of each resource a result of a call audited under this version linked, with that call's session: the
+   * reads this host audits, on this connection to the server that returned it (§6.2, §6.3).
+   */
+  readonly #linked = new Map<string, string>();
+  /** Whether the tool's handshake declaration fits this host's: only then are its calls audited (§6.1, §6.2). */
+  #toolNegotiated = false;
   /** The handshake request whose result carries the tool's declaration, until that result is read. */
   #handshakeId: string | undefined;
   #handshakeRead = false;
@@ -1368,12 +1425,16 @@ export class McpAuditReceiver extends FrameSeam {
     if (!isRequest(frame) || frame.params === undefined) {
       return frame;
     }
-    if (frame.method === TOOLS_CALL_METHOD && frame.params[META] !== undefined && !isObject(frame.params[META])) {
+    if (
+      AUDITED_METHODS.includes(frame.method as string) &&
+      frame.params[META] !== undefined &&
+      !isObject(frame.params[META])
+    ) {
       // A `_meta` that is not an object has nowhere to carry a session, so the call goes as it is, unaudited.
       return frame;
     }
     const params = this.#declared(frame.method, frame.params);
-    if (frame.method !== TOOLS_CALL_METHOD) {
+    if (!AUDITED_METHODS.includes(frame.method as string)) {
       return { ...frame, params };
     }
     const state = params[REQUEST_STATE];
@@ -1387,23 +1448,31 @@ export class McpAuditReceiver extends FrameSeam {
       held.clientId = frame.id;
       held.currentId = frame.id;
       this.#calls.set(idKey(frame.id), held);
-      const meta = {
-        ...metaOf(params),
-        [EXTENSION_ID]: { [fields.SESSION_ID]: held.sessionId, [fields.RESPONSES]: responses },
-      };
+      const meta = { ...metaOf(params), [EXTENSION_ID]: auditMeta(held, responses) };
       return { ...frame, params: { ...params, [META]: meta } };
     }
     if (isTaskAugmented(params)) {
       // This version binds no task-augmented call (§6.4), so the host does not ask to audit one.
       return { ...frame, params };
     }
-    const sessionId = this.#endpoint.openSession();
-    const meta = { ...metaOf(params), [EXTENSION_ID]: { [fields.SESSION_ID]: sessionId } };
+    let origin: string | undefined;
+    if (frame.method === RESOURCES_READ_METHOD) {
+      const uri = params.uri;
+      origin = typeof uri === 'string' ? this.#linked.get(uri) : undefined;
+      if (origin === undefined) {
+        // A resource no call audited here linked: the read is not audited (§6.2).
+        return { ...frame, params };
+      }
+    }
+    const sessionId =
+      origin === undefined ? this.#endpoint.openSession() : this.#endpoint.openSession(undefined, { origin });
+    const opened = { sessionId, method: frame.method as string, origin };
+    const meta = { ...metaOf(params), [EXTENSION_ID]: auditMeta(opened as HostCall) };
     const issued = { ...params, [META]: meta };
     const call: HostCall = {
       originalId: frame.id,
       params: structuredClone(issued),
-      sessionId,
+      ...opened,
       clientId: frame.id,
       currentId: frame.id,
       rounds: 0,
@@ -1425,7 +1494,7 @@ export class McpAuditReceiver extends FrameSeam {
    * retries keep the client's headers and get the affinity header added.
    */
   protected override outboundOptions(frame: JsonRpcFrame, options: unknown): unknown {
-    if (!isRequest(frame) || frame.method !== TOOLS_CALL_METHOD) {
+    if (!isRequest(frame) || !AUDITED_METHODS.includes(frame.method as string)) {
       return options;
     }
     const call = this.#calls.get(idKey(frame.id));
@@ -1513,13 +1582,14 @@ export class McpAuditReceiver extends FrameSeam {
    * the host's decision, made on `capabilityOf(client.getServerCapabilities())`. What the binding owes it
    * is that the fact is not silent, since every call the tool makes is otherwise unaudited.
    */
-  #checkDeclaration(capabilities: unknown): void {
+  /** Warn when the tool's declaration does not fit; whether it fits (§6.1, §6.2). */
+  #checkDeclaration(capabilities: unknown): boolean {
     const declared = capabilityOf(capabilities);
     if (declared === undefined) {
       console.warn(
         `auditable-mcp: the tool declared no auditable-mcp capability in the handshake (outcome ${NegotiationOutcome.UNDECLARED}); its calls are not audited`,
       );
-      return;
+      return false;
     }
     const fit = negotiate(this.#endpoint.capability, declared);
     if (!fit.negotiated) {
@@ -1529,6 +1599,7 @@ export class McpAuditReceiver extends FrameSeam {
           `levelFit=${fit.levelFit} countersignFit=${fit.countersignFit}); its calls are not audited`,
       );
     }
+    return fit.negotiated;
   }
 
   /** Write the host's declaration wherever this request carries the client's capabilities (§6.1). */
@@ -1629,6 +1700,10 @@ export class McpAuditReceiver extends FrameSeam {
         // follow in the session's queue, behind the audit work already there: the session ends when that
         // is done (§6.3), but the client does not wait on the host's audit.
         const result = message.result;
+        if (message.error === undefined) {
+          // Before the client has the result, so a read of a link it carries is audited (§6.3).
+          this.#rememberLinks(call, result);
+        }
         void this.#inSession(call.sessionId, async () => {
           if (message.error === undefined && result !== undefined) {
             for (const event of this.#eventsOf(result, call)) {
@@ -1636,7 +1711,7 @@ export class McpAuditReceiver extends FrameSeam {
               await this.#sealOutcome(event, call.sessionId);
             }
           }
-          await this.#close(call);
+          await this.#close(call, message.error === undefined ? contentOf(result) : []);
         });
         this.deliver(withoutAudit({ ...message, id: call.clientId }), extra);
         return;
@@ -1665,7 +1740,7 @@ export class McpAuditReceiver extends FrameSeam {
     if (isResponse(frame) && this.#handshakeId !== undefined && idKey(frame.id) === this.#handshakeId) {
       this.#handshakeId = undefined;
       this.#handshakeRead = true;
-      this.#checkDeclaration(frame.result?.capabilities);
+      this.#toolNegotiated = this.#checkDeclaration(frame.result?.capabilities);
       return frame;
     }
     if (frame.method === OUTCOME_METHOD && isRequest(frame)) {
@@ -1707,7 +1782,8 @@ export class McpAuditReceiver extends FrameSeam {
       if (call.ended) {
         return undefined;
       }
-      await this.#end(call);
+      this.#rememberLinks(call, result);
+      await this.#end(call, contentOf(result));
       return withoutAudit({ ...frame, id: call.clientId });
     }
     call.rounds += 1;
@@ -1754,15 +1830,9 @@ export class McpAuditReceiver extends FrameSeam {
     this.#calls.set(idKey(retryId), call);
     const params: Record<string, unknown> = structuredClone(call.params);
     params[REQUEST_STATE] = state;
-    params[META] = {
-      ...metaOf(params),
-      [EXTENSION_ID]: { [fields.SESSION_ID]: call.sessionId, [fields.RESPONSES]: responses },
-    };
+    params[META] = { ...metaOf(params), [EXTENSION_ID]: auditMeta(call, responses) };
     try {
-      await this.inner.send(
-        { jsonrpc: '2.0', id: retryId, method: TOOLS_CALL_METHOD, params },
-        this.#retryOptions(call),
-      );
+      await this.inner.send({ jsonrpc: '2.0', id: retryId, method: call.method, params }, this.#retryOptions(call));
     } catch (error) {
       if (call.ended) {
         // Cancelled while the retry was being sent: nothing is left to answer.
@@ -1908,20 +1978,54 @@ export class McpAuditReceiver extends FrameSeam {
   }
 
   /** The call ended, from within its session's queue: its session closes now (§6.3). */
-  async #end(call: HostCall): Promise<void> {
+  async #end(call: HostCall, content?: readonly ContentItem[]): Promise<void> {
     if (this.#detach(call)) {
-      await this.#close(call);
+      await this.#close(call, content);
     }
   }
 
-  /** Close the call's session once; the endpoint records any attempt left unresolved (§6.3). */
-  async #close(call: HostCall): Promise<void> {
+  /** Note each resource a call's result links, with its session, where this host audits reads (§6.2, §6.3). */
+  #rememberLinks(call: HostCall, result: Record<string, unknown> | undefined): void {
+    // A call is audited when the tool's declaration fits this host's, and reads are audited from this version on.
+    if (
+      call.method !== TOOLS_CALL_METHOD ||
+      !this.#toolNegotiated ||
+      this.#endpoint.capability.spec_version !== SPEC_VERSION
+    ) {
+      return;
+    }
+    const content = result?.content;
+    for (const item of Array.isArray(content) ? content : []) {
+      if (isObject(item) && item.type === RESOURCE_LINK_TYPE && typeof item.uri === 'string') {
+        this.#linked.delete(item.uri);
+        this.#linked.set(item.uri, call.sessionId);
+      }
+    }
+    // The most recent links are kept, as many as the idle sessions a connection keeps.
+    for (const uri of this.#linked.keys()) {
+      if (this.#linked.size <= MAX_IDLE_SESSIONS) {
+        break;
+      }
+      this.#linked.delete(uri);
+    }
+  }
+
+  /**
+   * Close the call's session once; the endpoint records any attempt left unresolved (§6.3). A read's session is
+   * closed with the content its final result delivered, or with none when it ended without one, for the host to
+   * check against the sealed retrieval (§7.7).
+   */
+  async #close(call: HostCall, content?: readonly ContentItem[]): Promise<void> {
     if (call.closed) {
       return;
     }
     call.closed = true;
     try {
-      await this.#endpoint.closeSession(call.sessionId);
+      if (call.origin === undefined) {
+        await this.#endpoint.closeSession(call.sessionId);
+      } else {
+        await this.#endpoint.closeSession(call.sessionId, content ?? []);
+      }
     } finally {
       this.#unclosed.delete(call.sessionId);
     }

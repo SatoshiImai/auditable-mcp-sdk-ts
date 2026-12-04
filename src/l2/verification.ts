@@ -14,7 +14,7 @@ import type { EcdsaVerify, Ed25519Engine } from '../crypto/engine';
 import { ES256_SIGNATURE_BYTES, nobleEcdsaVerify, nobleEd25519Engine } from '../crypto/noble';
 import * as fields from '../fields';
 import type { SignatureVerifier } from '../host';
-import { isEarlierSpecVersion, type RejectReason } from '../models';
+import { isSessionlessSpecVersion, type RejectReason } from '../models';
 import * as reasons from '../reasons';
 import { type KeyRegistry, KeyRole, type RegisteredKey, SignatureAlgorithm } from './keys';
 import { signaturePayload } from './signing';
@@ -28,7 +28,7 @@ const RAW_SIGNATURE_BYTES = { [SignatureAlgorithm.ED25519]: 64, [SignatureAlgori
  */
 function decodeSignature(event: Record<string, unknown>): Uint8Array | null {
   const encoded = event[fields.SIGNATURE];
-  if (isEarlierSpecVersion(event[fields.SPEC_VERSION])) {
+  if (isSessionlessSpecVersion(event[fields.SPEC_VERSION])) {
     if (typeof encoded !== 'string') {
       return null;
     }

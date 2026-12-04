@@ -117,3 +117,21 @@ export interface SaltedHashVector {
 }
 
 export const saltedHashVectors = load<SaltedHashVector[]>('salted-hash.json');
+
+export interface ResourceReadStep {
+  name: string;
+  channel: 'attempt' | 'outcome';
+  event: Record<string, unknown>;
+  expect: { status?: string; reason?: string; sealed?: boolean; anomalies: string[] };
+}
+export interface ResourceReadVector {
+  contents: { name: string; item: Record<string, unknown>; bytes_hex: string; entry: { hash: string; size: number } }[];
+  sessions: {
+    name: string;
+    origin: string | null;
+    steps: ResourceReadStep[];
+    served: Record<string, unknown>[];
+    close_anomalies: string[];
+  }[];
+}
+export const resourceReadVector = load<ResourceReadVector>('resource-read.json');

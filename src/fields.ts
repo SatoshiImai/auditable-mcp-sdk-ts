@@ -24,6 +24,8 @@ export const ACTION_CONTEXT_SALTED_HASH = 'action_context_salted_hash';
 export const SIGNER_SEQ = 'signer_seq';
 export const KEY_ID = 'key_id';
 export const SIGNATURE = 'signature';
+export const ORIGIN = 'origin';
+export const CONTENTS = 'contents';
 // The call an event sealed before v0.3 named, in place of `session_id`; read by the verifier only.
 export const CALL_ID = 'call_id';
 
@@ -31,6 +33,10 @@ export const CALL_ID = 'call_id';
 export const KIND = 'kind';
 export const REF = 'ref';
 export const SCOPE_HINT = 'scope_hint';
+
+// contents entry (§6.6).
+export const HASH = 'hash';
+export const SIZE = 'size';
 
 // Attempt response (§7.1). `reason` is shared with the event above.
 export const STATUS = 'status';

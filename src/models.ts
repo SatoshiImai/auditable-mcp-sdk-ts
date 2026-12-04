@@ -22,7 +22,15 @@ import { hasLoneSurrogate, MAX_SAFE_INTEGER } from './canonical';
 import { SALTED_HASH_PATTERN } from './salted-hash';
 
 // The only spec version defined by this contract; a mismatch is a hard validation error.
-export const SPEC_VERSION = 'auditable-mcp/0.4' as const;
+export const SPEC_VERSION = 'auditable-mcp/0.5' as const;
+
+/**
+ * The versions this SDK emits and ingests: the current one, and 0.4 for a binding whose own version fixes its
+ * events at 0.4 (Auditable A2A 0.1). A host fixes a session's version when it issues it (§6.3).
+ */
+export const EARLIER_EMITTED_SPEC_VERSION = 'auditable-mcp/0.4' as const;
+export const EMITTED_SPEC_VERSIONS = [EARLIER_EMITTED_SPEC_VERSION, SPEC_VERSION] as const;
+export type EmittedSpecVersion = (typeof EMITTED_SPEC_VERSIONS)[number];
 
 /**
  * The [SEP-2133] extension identifier: the key of the capability object in the `extensions` member of
@@ -161,20 +169,39 @@ const LEVEL2_TOGETHER = {
   path: ['signature'],
 };
 
+/** The digest and size of one item a retrieval served (§6.6). */
+export const contentEntrySchema = z.strictObject({
+  hash: z.string().regex(contextHashRegex),
+  size: z.int().min(0).max(MAX_SAFE_INTEGER),
+  uri_salted_hash: z.string().regex(saltedHashRegex).optional(),
+});
+export type ContentEntry = z.infer<typeof contentEntrySchema>;
+
+const ABORTED_REASON = { message: 'an aborted outcome requires a reason', path: ['reason'] };
+
 export const auditEventSchema = z
   .strictObject({
     spec_version: z.literal(SPEC_VERSION),
-    // The audit session the host issued for the parent tools/call (§6.3), hashed and signed.
+    // The audit session the host issued for the parent tools/call or read (§6.3), hashed and signed.
     session_id: z.string().regex(sessionIdRegex),
     ts: z.string().regex(datetimeRegex),
     ...auditEventFields,
     action_context_salted_hash: z.string().regex(saltedHashRegex).optional(),
+    // The session of the call whose result named the resource, on a retrieval's events only (§6.3, §6.6).
+    origin: z.string().regex(sessionIdRegex).optional(),
+    // The digest and size of each item served, on a retrieval's success outcome only (§6.6).
+    contents: z.array(contentEntrySchema).optional(),
   })
-  .refine((event) => event.outcome !== Outcome.ABORTED || event.reason !== undefined, {
-    message: 'an aborted outcome requires a reason',
-    path: ['reason'],
-  })
-  .refine(level2Together, LEVEL2_TOGETHER);
+  .refine((event) => event.outcome !== Outcome.ABORTED || event.reason !== undefined, ABORTED_REASON)
+  .refine(level2Together, LEVEL2_TOGETHER)
+  .refine(
+    (event) => (event.contents !== undefined) === (event.origin !== undefined && event.outcome === Outcome.SUCCESS),
+    { message: 'contents appear on the success outcome of a retrieval, and only there (§6.6)', path: ['contents'] },
+  )
+  .refine((event) => event.origin === undefined || event.origin !== event.session_id, {
+    message: "origin equals the event's own session_id (§6.3)",
+    path: ['origin'],
+  });
 export type AuditEvent = z.infer<typeof auditEventSchema>;
 
 // Published spec versions a verifier accepts when reading a sealed ledger. Emission and ingest stay
@@ -187,6 +214,7 @@ export const KNOWN_SPEC_VERSIONS = [
   'auditable-mcp/0.2',
   'auditable-mcp/0.3',
   'auditable-mcp/0.4',
+  'auditable-mcp/0.5',
 ] as const;
 
 const EARLIER_SPEC_VERSIONS = KNOWN_SPEC_VERSIONS.slice(0, -1) as [string, ...string[]];
@@ -194,6 +222,15 @@ const EARLIER_SPEC_VERSIONS = KNOWN_SPEC_VERSIONS.slice(0, -1) as [string, ...st
 /** True for a published `spec_version` before the current one, whose records a verifier reads in their own shape (§11.4). */
 export function isEarlierSpecVersion(version: unknown): boolean {
   return typeof version === 'string' && (EARLIER_SPEC_VERSIONS as readonly string[]).includes(version);
+}
+
+// The versions before the audit session (v0.3): an event names its call by `call_id`, numbers `signer_seq` per key,
+// and encodes its signature as standard padded base64 (§11.4).
+const SESSIONLESS_SPEC_VERSIONS: readonly string[] = ['auditable-mcp/0.1', 'auditable-mcp/0.1.1', 'auditable-mcp/0.2'];
+
+/** True for a published `spec_version` from before the audit session (v0.3), read in its own shape (§11.4). */
+export function isSessionlessSpecVersion(version: unknown): boolean {
+  return typeof version === 'string' && SESSIONLESS_SPEC_VERSIONS.includes(version);
 }
 
 // The verification views of events sealed before v0.3, each the vendored schema of its own version
@@ -254,11 +291,26 @@ const version03EventSchema = z
   })
   .refine(level2Together, LEVEL2_TOGETHER);
 
+// The 0.4 view: the current shape without a retrieval's `origin` and `contents`, which 0.5 added (§6.6). A
+// binding fixed at 0.4 also emits and ingests it.
+export const auditEventV04Schema = z
+  .strictObject({
+    spec_version: z.literal(EARLIER_EMITTED_SPEC_VERSION),
+    session_id: z.string().regex(sessionIdRegex),
+    ts: z.string().regex(datetimeRegex),
+    ...auditEventFields,
+    action_context_salted_hash: z.string().regex(saltedHashRegex).optional(),
+  })
+  .refine((event) => event.outcome !== Outcome.ABORTED || event.reason !== undefined, ABORTED_REASON)
+  .refine(level2Together, LEVEL2_TOGETHER);
+export type AuditEventV04 = z.infer<typeof auditEventV04Schema>;
+
 const EARLIER_EVENT_SCHEMAS: Record<string, z.ZodType> = {
   'auditable-mcp/0.1': version01EventSchema,
   'auditable-mcp/0.1.1': version011Or02EventSchema('auditable-mcp/0.1.1'),
   'auditable-mcp/0.2': version011Or02EventSchema('auditable-mcp/0.2'),
   'auditable-mcp/0.3': version03EventSchema,
+  'auditable-mcp/0.4': auditEventV04Schema,
 };
 
 /** An audit capability exchanged during negotiation: the version, level, and attempt mode (§6.1). */
@@ -323,13 +375,15 @@ export const attemptResponseSchema = z.discriminatedUnion('status', [
 export type AttemptResponse = z.infer<typeof attemptResponseSchema>;
 
 /**
- * What the host puts in a tools/call's `_meta` under the extension identifier (§6.3, §6.4).
+ * What the host puts in a tools/call's or an audited read's `_meta` under the extension identifier (§6.3, §6.4).
  *
  * `session_id` names the audit session on every request of the call; `responses` answers, on a
  * retry, every attempt of the round before, keyed by the attempt's `id`.
  */
 export const auditRequestMetaSchema = z.strictObject({
   session_id: z.string().regex(sessionIdRegex),
+  // For a read: the session of the call from whose result the host took the URI (§6.3).
+  origin: z.string().regex(sessionIdRegex).optional(),
   responses: z.record(z.string().regex(uuidRegex), attemptResponseSchema).optional(),
 });
 export type AuditRequestMeta = z.infer<typeof auditRequestMetaSchema>;
@@ -361,15 +415,26 @@ function firstError(schema: z.ZodType, event: unknown): string | null {
 }
 
 /**
- * Return the first structural validation message for `event` as a wire AuditEvent, or null if valid.
+ * Return the first structural validation message for `event` as a wire event, or null if valid.
  *
- * The strict ingest/emission shape check (§7.1): `spec_version` must equal the current `SPEC_VERSION`.
- * The ledger verifier uses `firstSealedValidationError` instead, which accepts any published version.
+ * The strict ingest/emission shape check (§7.1): `spec_version` must equal the version the session was issued
+ * under, `SPEC_VERSION` unless given. The ledger verifier uses `firstSealedValidationError` instead, which
+ * accepts any published version.
  *
  * @returns null if valid, otherwise the first error as `<path>: <message>`.
  */
-export function firstValidationError(event: unknown): string | null {
-  return firstError(auditEventSchema, event) ?? surrogateError(event);
+export function firstValidationError(event: unknown, specVersion: EmittedSpecVersion = SPEC_VERSION): string | null {
+  return firstError(emittedEventSchema(specVersion), event) ?? surrogateError(event);
+}
+
+/** The event schema of a version this SDK emits and ingests. */
+export function emittedEventSchema(specVersion: EmittedSpecVersion): z.ZodType {
+  return specVersion === SPEC_VERSION ? auditEventSchema : auditEventV04Schema;
+}
+
+/** True for a version this SDK emits and ingests (`EMITTED_SPEC_VERSIONS`). */
+export function isEmittedSpecVersion(version: unknown): version is EmittedSpecVersion {
+  return typeof version === 'string' && (EMITTED_SPEC_VERSIONS as readonly string[]).includes(version);
 }
 
 /** §8.1: every string, member names included, is Unicode scalar values; a lone surrogate is structural. */

@@ -13,7 +13,7 @@ import { CanonicalizationError } from './canonical';
 import * as fields from './fields';
 import { computeRecordHash, countersignaturePayload, GENESIS_HASH } from './hashing';
 import type { SealedRecord } from './ledger';
-import { firstSealedValidationError, isEarlierSpecVersion, KNOWN_SPEC_VERSIONS, Outcome } from './models';
+import { firstSealedValidationError, isSessionlessSpecVersion, KNOWN_SPEC_VERSIONS, Outcome } from './models';
 import * as reasons from './reasons';
 import { AmcpUsageError } from './transport';
 
@@ -245,7 +245,7 @@ function operationKey(sessionId: unknown, id: unknown): string {
  * `signer_seq` accounting and replay checks, which its per-key numbering does not fit.
  */
 function isSessionScoped(event: Record<string, unknown>): boolean {
-  return !isEarlierSpecVersion(event[fields.SPEC_VERSION]);
+  return !isSessionlessSpecVersion(event[fields.SPEC_VERSION]);
 }
 
 /**
@@ -719,6 +719,7 @@ export function verifyLedger(
       schemaIssues.push({ seq: record.seq, kind: reasons.SCHEMA_INVALID, detail: structural });
     }
   }
+  schemaIssues.push(...retrievalIssues(records, adapter));
   if (schemaIssues.length === 0) {
     return report;
   }
@@ -730,4 +731,47 @@ export function verifyLedger(
     unchecked: report.unchecked,
     complete: false,
   };
+}
+
+/**
+ * The per-session retrieval checks a verifier makes from the ledger alone (§11.4).
+ *
+ * Counted over attempts and the outcomes that correlate to a sealed attempt, since an aborted outcome with none
+ * accounts for a refusal (§7.2): a session holding more than one retrieval attempt id, or more than one `origin`,
+ * is `replay-detected`. Whether a session was a read's is not in the ledger.
+ */
+function retrievalIssues(records: readonly SealedRecord[], adapter: RecordAdapter): VerifyIssue[] {
+  const attempts = new Set<string>();
+  const ids = new Map<string, Set<string>>();
+  const origins = new Map<string, Set<string>>();
+  for (const record of records) {
+    const key = operationKey(adapter.sessionOf?.(record.event), adapter.idOf(record.event));
+    if (adapter.isAttempt(record.event)) {
+      attempts.add(key);
+    } else if (!attempts.has(key)) {
+      continue;
+    }
+    const inner = adapter.eventOf(record.event);
+    if (inner === null || typeof inner !== 'object') {
+      continue;
+    }
+    const event = inner as Record<string, unknown>;
+    const origin = event[fields.ORIGIN];
+    const sessionId = event[fields.SESSION_ID];
+    if (typeof origin !== 'string' || typeof sessionId !== 'string') {
+      continue;
+    }
+    ids.set(sessionId, (ids.get(sessionId) ?? new Set()).add(String(event[fields.ID])));
+    origins.set(sessionId, (origins.get(sessionId) ?? new Set()).add(origin));
+  }
+  const issues: VerifyIssue[] = [];
+  for (const sessionId of [...ids.keys()].sort()) {
+    if ((ids.get(sessionId)?.size ?? 0) > 1) {
+      issues.push({ seq: null, kind: REPLAY_DETECTED, detail: `session ${sessionId}: more than one retrieval` });
+    }
+    if ((origins.get(sessionId)?.size ?? 0) > 1) {
+      issues.push({ seq: null, kind: REPLAY_DETECTED, detail: `session ${sessionId}: more than one origin` });
+    }
+  }
+  return issues;
 }

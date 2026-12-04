@@ -27,6 +27,7 @@ export {
   negotiate,
 } from './capability';
 export { type Clock, nowIso, SystemClock } from './clock';
+export { type ContentDigest, type ContentItem, contentEntries, itemBytes, wtf8 } from './content';
 export type { EcdsaVerify, Ed25519Engine, Ed25519KeyPair } from './crypto/engine';
 export { Posture, transportFor, UnnegotiatedCallError } from './degradation';
 export {
@@ -84,15 +85,22 @@ export {
   type AttemptResponse,
   type AuditCapability,
   type AuditEvent,
+  type AuditEventV04,
   type AuditRequestMeta,
   type AuditResultMeta,
   acceptResponseSchema,
   attemptResponseSchema,
   auditCapabilitySchema,
   auditEventSchema,
+  auditEventV04Schema,
   auditRequestMetaSchema,
   auditResultMetaSchema,
+  type ContentEntry,
   Countersign,
+  contentEntrySchema,
+  EARLIER_EMITTED_SPEC_VERSION,
+  EMITTED_SPEC_VERSIONS,
+  type EmittedSpecVersion,
   EXTENSION_ID,
   firstSealedValidationError,
   firstValidationError,
@@ -115,6 +123,7 @@ export {
   AmcpAbortedError,
   AmcpSession,
   AuditedAction,
+  AuditedRetrieval,
   type CountersignatureVerifier,
   type Deps,
   type EventSigner,
@@ -141,5 +150,5 @@ export {
 } from './verify';
 export { type AuditSpec, withAudit } from './with-audit';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 export { disclosureOf, newSalt, openSaltedHash, SALTED_HASH_PATTERN, saltedHashOf } from './salted-hash';
