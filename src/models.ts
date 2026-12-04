@@ -224,6 +224,15 @@ export function isEarlierSpecVersion(version: unknown): boolean {
   return typeof version === 'string' && (EARLIER_SPEC_VERSIONS as readonly string[]).includes(version);
 }
 
+// The versions before the audit session (v0.3): an event names its call by `call_id`, numbers `signer_seq` per key,
+// and encodes its signature as standard padded base64 (§11.4).
+const SESSIONLESS_SPEC_VERSIONS: readonly string[] = ['auditable-mcp/0.1', 'auditable-mcp/0.1.1', 'auditable-mcp/0.2'];
+
+/** True for a published `spec_version` from before the audit session (v0.3), read in its own shape (§11.4). */
+export function isSessionlessSpecVersion(version: unknown): boolean {
+  return typeof version === 'string' && SESSIONLESS_SPEC_VERSIONS.includes(version);
+}
+
 // The verification views of events sealed before v0.3, each the vendored schema of its own version
 // (spec/schema/earlier/). They named the call by its JSON-RPC `call_id` and wrote the signature in
 // standard base64; 0.1 also numbered events as `sequence` and left `reason` and `signature` free. Their

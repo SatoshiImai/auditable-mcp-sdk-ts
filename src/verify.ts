@@ -13,7 +13,7 @@ import { CanonicalizationError } from './canonical';
 import * as fields from './fields';
 import { computeRecordHash, countersignaturePayload, GENESIS_HASH } from './hashing';
 import type { SealedRecord } from './ledger';
-import { firstSealedValidationError, isEarlierSpecVersion, KNOWN_SPEC_VERSIONS, Outcome } from './models';
+import { firstSealedValidationError, isSessionlessSpecVersion, KNOWN_SPEC_VERSIONS, Outcome } from './models';
 import * as reasons from './reasons';
 import { AmcpUsageError } from './transport';
 
@@ -245,7 +245,7 @@ function operationKey(sessionId: unknown, id: unknown): string {
  * `signer_seq` accounting and replay checks, which its per-key numbering does not fit.
  */
 function isSessionScoped(event: Record<string, unknown>): boolean {
-  return !isEarlierSpecVersion(event[fields.SPEC_VERSION]);
+  return !isSessionlessSpecVersion(event[fields.SPEC_VERSION]);
 }
 
 /**

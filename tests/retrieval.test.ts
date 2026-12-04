@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { type ContentItem, contentEntries } from '../src/content';
 import { AuditHost } from '../src/host';
 import { InProcessTransport } from '../src/in-process';
+import { Ed25519Signer, generateToolKey, KeyRegistry, KeyRegistryVerifier } from '../src/l2';
 import { McpAuditReceiver, McpAuditTransport } from '../src/mcp';
 import { type AuditCapability, Countersign, EARLIER_EMITTED_SPEC_VERSION, Level, SPEC_VERSION } from '../src/models';
 import { AmcpAbortedError, AmcpSession } from '../src/session';
@@ -242,5 +243,30 @@ describe.each([
     const origins = await readOverMcp(host, { modern, call: false, uri: 'janus://answer/2' });
     expect(host.records()).toEqual([]);
     expect(origins).toEqual([undefined]);
+  });
+});
+
+describe('a signed 0.4 session', () => {
+  it('verifies as signed: its signature is base64url, as every version from 0.3 on (§5.1, §11.4)', async () => {
+    const key = generateToolKey('tool-key');
+    const registry = new KeyRegistry();
+    registry.registerToolKey(key);
+    const host = new AuditHost(
+      'a2a',
+      { ...EARLIER, level: Level.L2 },
+      { verifier: new KeyRegistryVerifier(registry), clock: new MonotonicClock() },
+    );
+    host.openSession(CALL);
+    const session = new AmcpSession(new InProcessTransport(host), CALL, {
+      signer: Ed25519Signer.fromToolKey(key),
+      specVersion: EARLIER_EMITTED_SPEC_VERSION,
+    });
+    {
+      await using action = await session.action('tools.call', TARGET, { mutates: false, egress: false });
+      action.succeeded();
+    }
+    expect(host.anomalies()).toEqual([]);
+    const checker = new KeyRegistryVerifier(registry);
+    expect(verifyLedger(host.records(), { signatureChecker: checker.check }).ok).toBe(true);
   });
 });
