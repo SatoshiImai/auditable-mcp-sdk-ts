@@ -289,8 +289,11 @@ const report = verifyLedger(newRecords, { resumeFrom: first.checkpoint, anchored
 - A checkpoint is made only by a verification, and holds everything the §11.4 procedures carry from one record
   to the next. It is the verifier's own record of a chain it recomputed from genesis; it is not a position that
   can be supplied from elsewhere, and one that was not returned by a verification is refused.
+- A checkpoint lives in the process that made it: it is not saved or copied, and a process starting afresh
+  verifies the whole chain once.
 - Pass the same adapter, checkers, and out-of-band inputs as the verification that made it. Those that can be
-  compared (`expectedPrincipal`, `countersignatureRequired`, `expectedIdentity`) are, and a difference is refused.
+  compared (`expectedPrincipal`, `countersignatureRequired`, `expectedIdentity`, and whether there is a checker of
+  each kind) are, and a difference is refused.
 - What going on does not recompute is the records before the checkpoint. A record there whose body was changed
   afterwards is found only by verifying the whole chain again, so a verifier that keeps a checkpoint also
   verifies the whole chain from time to time. A record that went missing or was replaced at the checkpoint

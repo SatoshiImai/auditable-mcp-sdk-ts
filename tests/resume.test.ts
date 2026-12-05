@@ -115,7 +115,7 @@ describe.each(VERIFIERS)('%s going on from a checkpoint', (_name, verify) => {
     const once = withoutCheckpoint(verify(records.slice(6), { ...options, resumeFrom: first.checkpoint }));
     const twice = withoutCheckpoint(verify(records.slice(6), { ...options, resumeFrom: first.checkpoint }));
     expect(twice).toEqual(once);
-    expect(first.checkpoint.count).toBe(6);
+    expect(first.checkpoint?.count).toBe(6);
   });
 
   it('finds a chain rewritten under the checkpoint: the next record does not link to what was verified', () => {
@@ -171,8 +171,75 @@ describe('a checkpoint is the verifier own', () => {
 
   it('says how far it read and the tail it computed', () => {
     const report = verifyLedger(records);
-    expect(report.checkpoint.count).toBe(2);
-    expect(report.checkpoint.computedDigest).toBe(report.computedDigest);
+    expect(report.checkpoint?.count).toBe(2);
+    expect(report.checkpoint?.computedDigest).toBe(report.computedDigest);
     expect(Object.isFrozen(report.checkpoint)).toBe(true);
+  });
+});
+
+/** Records that cannot be canonicalized, and one claiming the `seq` of a record before it. */
+function awkward(): SealedRecord[] {
+  const records = chain([
+    makeAttempt(eventIdAt(1)),
+    makeAttempt(eventIdAt(2)),
+    makeAttempt(eventIdAt(3)),
+    makeAttempt(eventIdAt(4)),
+    makeAttempt(eventIdAt(5)),
+    makeAttempt(eventIdAt(5), { outcome: 'success' }),
+  ]);
+  const at = (index: number): SealedRecord => {
+    const record = records[index];
+    if (record === undefined) throw new Error('no record');
+    return record;
+  };
+  const { action_type: _dropped, ...withoutType } = at(1).event;
+  records[1] = { ...at(1), event: withoutType };
+  records[2] = { ...at(2), event: { ...at(2).event, n: 2 ** 60 } };
+  records[3] = { ...at(3), seq: 1, event: { ...at(3).event, n: 2 ** 60 } };
+  return records;
+}
+
+describe.each(VERIFIERS)('%s going on around what it cannot read', (_name, verify) => {
+  it('reports what the whole chain reports around records that cannot be canonicalized', () => {
+    // A finding the chain makes later for a `seq` decides what the ledger reports of it, whichever piece it is in.
+    const records = awkward();
+    const whole = withoutCheckpoint(verify(records, {}));
+    for (let cut = 0; cut <= records.length; cut += 1) {
+      expect(withoutCheckpoint(inPieces(verify, records, [cut], {})), `cut at ${cut}`).toEqual(whole);
+    }
+  });
+
+  it('changes nothing for a piece of no records', () => {
+    const records = eventful();
+    const options: VerifyLedgerOptions = { signatureChecker: () => true, countersignatureRequired: true };
+    expect(withoutCheckpoint(inPieces(verify, records, [4, 4, 4, 9], options))).toEqual(
+      withoutCheckpoint(verify(records, options)),
+    );
+  });
+
+  it('keeps what the checkpoint carries out of reach of a caller editing a report', () => {
+    const records = eventful();
+    const options: VerifyLedgerOptions = { signatureChecker: () => true, countersignatureRequired: true };
+    const first = verify(records.slice(0, 6), options);
+    for (const issue of first.issues) {
+      issue.kind = 'edited';
+      issue.detail = 'edited';
+    }
+    const rest = verify(records.slice(6), { ...options, resumeFrom: first.checkpoint });
+    expect(rest.issues.some((issue) => issue.kind === 'edited')).toBe(false);
+    expect(withoutCheckpoint(rest)).toEqual(withoutCheckpoint(verify(records, options)));
+  });
+});
+
+describe('going on with a checker where there was none', () => {
+  it('is refused: the chain would report what no verification of it reports', () => {
+    const records = chain([makeAttempt(eventIdAt(1)), makeAttempt(eventIdAt(1), { outcome: 'success' })]);
+    const first = verifyLedger(records.slice(0, 1));
+    expect(() =>
+      verifyLedger(records.slice(1), { resumeFrom: first.checkpoint, signatureChecker: () => true }),
+    ).toThrow(AmcpUsageError);
+    expect(() =>
+      verifyLedger(records.slice(1), { resumeFrom: first.checkpoint, countersignatureChecker: () => true }),
+    ).toThrow(AmcpUsageError);
   });
 });

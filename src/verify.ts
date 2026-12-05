@@ -51,8 +51,11 @@ export interface VerifyReport {
   unchecked: readonly string[];
   /** True when nothing was found and nothing applicable was skipped (§11.4). */
   complete: boolean;
-  /** Where this verification stopped, to go on from with `resumeFrom` once the chain has grown. */
-  checkpoint: VerifyCheckpoint;
+  /**
+   * Where this verification stopped, to go on from with `resumeFrom` once the chain has grown. Always present on a
+   * report `verifyChain` or `verifyLedger` returns; optional so that a report built elsewhere still types.
+   */
+  checkpoint?: VerifyCheckpoint;
 }
 
 /**
@@ -415,17 +418,25 @@ function unaccountedOf(accounting: SignerSeqAccounting): UnaccountedSignerSeq[] 
 /** The out-of-band inputs a checkpoint can be compared on; a verification goes on only under the same ones. */
 interface ComparableInputs {
   expectedPrincipal: unknown;
-  countersignatureRequired: boolean;
-  expectedIdentity: string | null;
+  /** The rest, as one string: the countersignature requirement, the identity, and whether there is each checker. */
+  others: string;
 }
 
-function comparableInputs(expectedPrincipal: unknown, options: VerifyOptions): ComparableInputs {
-  const identity = options.expectedIdentity;
+/**
+ * The inputs a checkpoint can be compared on. The checkers themselves cannot be compared, but whether there is one
+ * can: a chain checked with one up to the checkpoint and without one after it would report what no verification of
+ * the whole chain reports.
+ */
+function comparableInputs(inputs: ResolvedInputs): ComparableInputs {
+  const identity = inputs.options.expectedIdentity;
   return {
-    expectedPrincipal,
-    countersignatureRequired: options.countersignatureRequired === true,
-    expectedIdentity:
-      identity === undefined ? null : JSON.stringify([identity.logId, [...identity.hostKeyIds].map(String).sort()]),
+    expectedPrincipal: inputs.expectedPrincipal,
+    others: JSON.stringify([
+      inputs.options.countersignatureRequired === true,
+      identity === undefined ? null : [identity.logId, [...identity.hostKeyIds].map(String).sort()],
+      inputs.countersignatureChecker !== undefined,
+      inputs.signatureChecker !== undefined,
+    ]),
   };
 }
 
@@ -532,11 +543,7 @@ function resumedState(
       `resumeFrom is a checkpoint of ${state.kind === 'chain' ? 'verifyChain' : 'verifyLedger'}; go on with that function`,
     );
   }
-  if (
-    JSON.stringify([state.inputs.countersignatureRequired, state.inputs.expectedIdentity]) !==
-      JSON.stringify([inputs.countersignatureRequired, inputs.expectedIdentity]) ||
-    state.inputs.expectedPrincipal !== inputs.expectedPrincipal
-  ) {
+  if (state.inputs.others !== inputs.others || state.inputs.expectedPrincipal !== inputs.expectedPrincipal) {
     throw new AmcpUsageError('resumeFrom was made under other out-of-band inputs; verify the whole chain instead');
   }
   return {
@@ -602,7 +609,7 @@ export function verifyChain(
     options: positionalOptions,
   });
   refuseStructuredPrincipal(inputs.expectedPrincipal);
-  const state = resumedState(inputs.resumeFrom, 'chain', comparableInputs(inputs.expectedPrincipal, inputs.options));
+  const state = resumedState(inputs.resumeFrom, 'chain', comparableInputs(inputs));
   const report = runChain(records, inputs, state.chain);
   return { ...report, checkpoint: makeCheckpoint(state) };
 }
@@ -833,7 +840,8 @@ function runChain(
   // §11.4: a `signer_seq` missing within one key's sequence in one session, and not accounted for by a
   // sealed refusal, may mark a suppressed event. It is computable from the records alone - no registry -
   // so a verifier that omits it is silently dropping the one suppression signal the ledger carries.
-  const whole = [...issues];
+  // Copies: a caller that edits a report's issues does not reach what the checkpoint carries.
+  const whole = issues.map((issue) => ({ ...issue }));
   for (const gap of unaccountedOf(state.accounting)) {
     whole.push({
       seq: null,
@@ -913,7 +921,7 @@ export function verifyLedger(
     options: positionalOptions,
   });
   refuseStructuredPrincipal(inputs.expectedPrincipal);
-  const state = resumedState(inputs.resumeFrom, 'ledger', comparableInputs(inputs.expectedPrincipal, inputs.options));
+  const state = resumedState(inputs.resumeFrom, 'ledger', comparableInputs(inputs));
   const ledger = state.ledger ?? newLedgerState();
   state.ledger = ledger;
   const { adapter } = inputs;
@@ -931,13 +939,18 @@ export function verifyLedger(
     const structural =
       firstSealedValidationError(inner) ??
       (regressed ? `spec_version ${String(version)} is sealed after a record of a later version` : null);
-    if (structural !== null && !reported.has(record.seq)) {
+    // Kept whatever the chain reported, and left out only below: a record sealed after the checkpoint may claim the
+    // `seq` of one before it.
+    if (structural !== null) {
       ledger.schemaIssues.push({ seq: record.seq, kind: reasons.SCHEMA_INVALID, detail: structural });
     }
     readRetrieval(ledger, record, adapter);
   }
   const checkpoint = makeCheckpoint(state);
-  const schemaIssues = [...ledger.schemaIssues, ...retrievalIssues(ledger)];
+  const schemaIssues = [
+    ...ledger.schemaIssues.filter((issue) => !reported.has(issue.seq)).map((issue) => ({ ...issue })),
+    ...retrievalIssues(ledger),
+  ];
   if (schemaIssues.length === 0) {
     return { ...report, checkpoint };
   }
