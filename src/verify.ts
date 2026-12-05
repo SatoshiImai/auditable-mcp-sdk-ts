@@ -51,6 +51,23 @@ export interface VerifyReport {
   unchecked: readonly string[];
   /** True when nothing was found and nothing applicable was skipped (§11.4). */
   complete: boolean;
+  /** Where this verification stopped, to go on from with `resumeFrom` once the chain has grown. */
+  checkpoint: VerifyCheckpoint;
+}
+
+/**
+ * Where a verification stopped: everything it carries from one record to the next (§11.4), so that a later
+ * verification of the records sealed since reports what one of the whole chain would.
+ *
+ * Opaque, and made only by `verifyChain` and `verifyLedger`. A checkpoint therefore always stands on a chain
+ * this verifier recomputed from genesis; a position supplied from outside the verifier is never one. Using a
+ * checkpoint does not change it.
+ */
+export interface VerifyCheckpoint {
+  /** How many records the verification has read: the `seq` the next record must carry. */
+  readonly count: number;
+  /** The recomputed `record_hash` of the last record read. */
+  readonly computedDigest: string;
 }
 
 /**
@@ -101,6 +118,13 @@ export interface VerifyOptions {
  */
 export interface VerifyLedgerOptions extends VerifyOptions {
   anchoredDigest?: string | undefined;
+  /**
+   * Go on from where an earlier verification of the same chain stopped: pass the `checkpoint` its report
+   * returned, and in `records` only the records sealed after it (`seq` from the checkpoint's count on). The
+   * report is the one a verification of the whole chain from genesis would return. Pass the same adapter,
+   * checkers and out-of-band inputs as the verification that made the checkpoint.
+   */
+  resumeFrom?: VerifyCheckpoint | undefined;
   adapter?: RecordAdapter | undefined;
   expectedPrincipal?: unknown;
   /** A function, e.g. `CountersignatureRegistryVerifier#check` - not the verifier object itself. */
@@ -112,6 +136,7 @@ export interface VerifyLedgerOptions extends VerifyOptions {
 /** The inputs of either calling form, resolved to one shape and checked. */
 interface ResolvedInputs {
   anchoredDigest: string | undefined;
+  resumeFrom: VerifyCheckpoint | undefined;
   adapter: RecordAdapter;
   expectedPrincipal: unknown;
   countersignatureChecker: CountersignatureChecker | undefined;
@@ -146,6 +171,7 @@ function resolveInputs(
   if (second !== null && typeof second === 'object') {
     const {
       anchoredDigest,
+      resumeFrom,
       adapter,
       expectedPrincipal,
       countersignatureChecker,
@@ -155,6 +181,7 @@ function resolveInputs(
     } = second;
     return {
       anchoredDigest,
+      resumeFrom,
       adapter: adapter ?? DEFAULT_ADAPTER,
       expectedPrincipal,
       countersignatureChecker: requireChecker(
@@ -171,6 +198,7 @@ function resolveInputs(
   }
   return {
     anchoredDigest: second,
+    resumeFrom: undefined,
     ...positional,
     countersignatureChecker: requireChecker(
       positional.countersignatureChecker,
@@ -297,46 +325,77 @@ function missingRuns(present: ReadonlySet<number>): Array<[number, number]> {
  *   appearance, ascending.
  */
 export function unaccountedSignerSeq(events: Iterable<unknown>): UnaccountedSignerSeq[] {
-  const listed = [...events].filter(
-    (event): event is Record<string, unknown> =>
-      event !== null && typeof event === 'object' && isSessionScoped(event as Record<string, unknown>),
-  );
-  // Read in chain order: a refusal is correlated only by an attempt sealed before it (§7.2).
-  const sealedAttempts = new Set<string>();
-  const groups = new Map<string, { keyId: string; sessionId: string; values: number[]; refusals: number[] }>();
-  for (const event of listed) {
-    const operation = operationKey(event[fields.SESSION_ID], event[fields.ID]);
-    const refusal =
-      event[fields.OUTCOME] === Outcome.ABORTED &&
-      REFUSAL_REASONS.includes(String(event[fields.REASON])) &&
-      !sealedAttempts.has(operation);
-    if (event[fields.OUTCOME] === Outcome.ATTEMPTED) {
-      sealedAttempts.add(operation);
-    }
-    const keyId = event[fields.KEY_ID];
-    const sessionId = event[fields.SESSION_ID];
-    const signerSeq = event[fields.SIGNER_SEQ];
-    if (
-      typeof keyId === 'string' &&
-      typeof sessionId === 'string' &&
-      typeof signerSeq === 'number' &&
-      Number.isSafeInteger(signerSeq) &&
-      signerSeq >= 0
-    ) {
-      const group = JSON.stringify([keyId, sessionId]);
-      const entry = groups.get(group) ?? { keyId, sessionId, values: [], refusals: [] };
-      entry.values.push(signerSeq);
-      if (refusal) {
-        entry.refusals.push(signerSeq);
-      }
-      groups.set(group, entry);
-    }
+  const accounting = newAccounting();
+  for (const event of events) {
+    account(accounting, event);
   }
+  return unaccountedOf(accounting);
+}
+
+/** What §11.4's accounting has read so far: carried from one record to the next, and across a checkpoint. */
+interface SignerSeqAccounting {
+  sealedAttempts: Set<string>;
+  groups: Map<string, { keyId: string; sessionId: string; values: number[]; refusals: number[] }>;
+}
+
+function newAccounting(): SignerSeqAccounting {
+  return { sealedAttempts: new Set(), groups: new Map() };
+}
+
+function copyAccounting(accounting: SignerSeqAccounting): SignerSeqAccounting {
+  return {
+    sealedAttempts: new Set(accounting.sealedAttempts),
+    groups: new Map(
+      [...accounting.groups].map(([group, entry]) => [
+        group,
+        { ...entry, values: [...entry.values], refusals: [...entry.refusals] },
+      ]),
+    ),
+  };
+}
+
+/** Read one event, in chain order, into the accounting. */
+function account(accounting: SignerSeqAccounting, candidate: unknown): void {
+  if (candidate === null || typeof candidate !== 'object' || !isSessionScoped(candidate as Record<string, unknown>)) {
+    return;
+  }
+  const event = candidate as Record<string, unknown>;
+  // Read in chain order: a refusal is correlated only by an attempt sealed before it (§7.2).
+  const operation = operationKey(event[fields.SESSION_ID], event[fields.ID]);
+  const refusal =
+    event[fields.OUTCOME] === Outcome.ABORTED &&
+    REFUSAL_REASONS.includes(String(event[fields.REASON])) &&
+    !accounting.sealedAttempts.has(operation);
+  if (event[fields.OUTCOME] === Outcome.ATTEMPTED) {
+    accounting.sealedAttempts.add(operation);
+  }
+  const keyId = event[fields.KEY_ID];
+  const sessionId = event[fields.SESSION_ID];
+  const signerSeq = event[fields.SIGNER_SEQ];
+  if (
+    typeof keyId === 'string' &&
+    typeof sessionId === 'string' &&
+    typeof signerSeq === 'number' &&
+    Number.isSafeInteger(signerSeq) &&
+    signerSeq >= 0
+  ) {
+    const group = JSON.stringify([keyId, sessionId]);
+    const entry = accounting.groups.get(group) ?? { keyId, sessionId, values: [], refusals: [] };
+    entry.values.push(signerSeq);
+    if (refusal) {
+      entry.refusals.push(signerSeq);
+    }
+    accounting.groups.set(group, entry);
+  }
+}
+
+/** The unaccounted runs of what the accounting has read, leaving it as it was. */
+function unaccountedOf(accounting: SignerSeqAccounting): UnaccountedSignerSeq[] {
   const unaccounted: UnaccountedSignerSeq[] = [];
-  for (const { keyId, sessionId, values, refusals } of groups.values()) {
+  for (const { keyId, sessionId, values, refusals } of accounting.groups.values()) {
     const missing = missingRuns(new Set(values));
     // The smallest value still missing below a refusal is always the first of the first run.
-    for (const refusal of refusals.sort((a, b) => a - b)) {
+    for (const refusal of [...refusals].sort((a, b) => a - b)) {
       const run = missing[0];
       if (run === undefined || run[0] >= refusal) {
         continue;
@@ -351,6 +410,141 @@ export function unaccountedSignerSeq(events: Iterable<unknown>): UnaccountedSign
     }
   }
   return unaccounted;
+}
+
+/** The out-of-band inputs a checkpoint can be compared on; a verification goes on only under the same ones. */
+interface ComparableInputs {
+  expectedPrincipal: unknown;
+  countersignatureRequired: boolean;
+  expectedIdentity: string | null;
+}
+
+function comparableInputs(expectedPrincipal: unknown, options: VerifyOptions): ComparableInputs {
+  const identity = options.expectedIdentity;
+  return {
+    expectedPrincipal,
+    countersignatureRequired: options.countersignatureRequired === true,
+    expectedIdentity:
+      identity === undefined ? null : JSON.stringify([identity.logId, [...identity.hostKeyIds].map(String).sort()]),
+  };
+}
+
+/** Everything `verifyChain` carries from one record to the next. */
+interface ChainState {
+  count: number;
+  prevRecomputed: string;
+  attempted: Set<string>;
+  numbered: Map<string, number>;
+  countersignatureUnchecked: boolean;
+  l2Unchecked: boolean;
+  /** The findings of the records read, in chain order; the whole-chain findings are added at the end. */
+  recordIssues: VerifyIssue[];
+  accounting: SignerSeqAccounting;
+}
+
+/** What `verifyLedger` carries beyond the chain's. */
+interface LedgerState {
+  latest: number;
+  schemaIssues: VerifyIssue[];
+  retrievalAttempts: Set<string>;
+  retrievalIds: Map<string, Set<string>>;
+  retrievalOrigins: Map<string, Set<string>>;
+}
+
+interface CheckpointState {
+  kind: 'chain' | 'ledger';
+  inputs: ComparableInputs;
+  chain: ChainState;
+  ledger: LedgerState | undefined;
+}
+
+function newChainState(): ChainState {
+  return {
+    count: 0,
+    prevRecomputed: GENESIS_HASH,
+    attempted: new Set(),
+    numbered: new Map(),
+    countersignatureUnchecked: false,
+    l2Unchecked: false,
+    recordIssues: [],
+    accounting: newAccounting(),
+  };
+}
+
+function copyChainState(state: ChainState): ChainState {
+  return {
+    ...state,
+    attempted: new Set(state.attempted),
+    numbered: new Map(state.numbered),
+    recordIssues: [...state.recordIssues],
+    accounting: copyAccounting(state.accounting),
+  };
+}
+
+function newLedgerState(): LedgerState {
+  return {
+    latest: -1,
+    schemaIssues: [],
+    retrievalAttempts: new Set(),
+    retrievalIds: new Map(),
+    retrievalOrigins: new Map(),
+  };
+}
+
+function copyLedgerState(state: LedgerState): LedgerState {
+  const copySets = (map: Map<string, Set<string>>) => new Map([...map].map(([key, set]) => [key, new Set(set)]));
+  return {
+    ...state,
+    schemaIssues: [...state.schemaIssues],
+    retrievalAttempts: new Set(state.retrievalAttempts),
+    retrievalIds: copySets(state.retrievalIds),
+    retrievalOrigins: copySets(state.retrievalOrigins),
+  };
+}
+
+// A checkpoint is a frozen handle; its state is held here, out of the caller's reach, so it cannot be made up.
+const checkpointStates = new WeakMap<VerifyCheckpoint, CheckpointState>();
+
+function makeCheckpoint(state: CheckpointState): VerifyCheckpoint {
+  const checkpoint: VerifyCheckpoint = Object.freeze({
+    count: state.chain.count,
+    computedDigest: state.chain.prevRecomputed,
+  });
+  checkpointStates.set(checkpoint, state);
+  return checkpoint;
+}
+
+/** The state a verification goes on from: a copy, so the checkpoint it came from stays as it was. */
+function resumedState(
+  checkpoint: VerifyCheckpoint | undefined,
+  kind: 'chain' | 'ledger',
+  inputs: ComparableInputs,
+): CheckpointState {
+  if (checkpoint === undefined) {
+    return { kind, inputs, chain: newChainState(), ledger: kind === 'ledger' ? newLedgerState() : undefined };
+  }
+  const state = checkpointStates.get(checkpoint);
+  if (state === undefined) {
+    throw new AmcpUsageError('resumeFrom must be the checkpoint a verification returned, not a made-up position');
+  }
+  if (state.kind !== kind) {
+    throw new AmcpUsageError(
+      `resumeFrom is a checkpoint of ${state.kind === 'chain' ? 'verifyChain' : 'verifyLedger'}; go on with that function`,
+    );
+  }
+  if (
+    JSON.stringify([state.inputs.countersignatureRequired, state.inputs.expectedIdentity]) !==
+      JSON.stringify([inputs.countersignatureRequired, inputs.expectedIdentity]) ||
+    state.inputs.expectedPrincipal !== inputs.expectedPrincipal
+  ) {
+    throw new AmcpUsageError('resumeFrom was made under other out-of-band inputs; verify the whole chain instead');
+  }
+  return {
+    kind,
+    inputs,
+    chain: copyChainState(state.chain),
+    ledger: state.ledger === undefined ? undefined : copyLedgerState(state.ledger),
+  };
 }
 
 /**
@@ -400,17 +594,23 @@ export function verifyChain(
   positionalSignatureChecker?: SignatureChecker,
   positionalOptions: VerifyOptions = {},
 ): VerifyReport {
-  const { anchoredDigest, adapter, expectedPrincipal, countersignatureChecker, signatureChecker, options } =
-    resolveInputs(second, {
-      adapter: positionalAdapter,
-      expectedPrincipal: positionalPrincipal,
-      countersignatureChecker: positionalCountersignatureChecker,
-      signatureChecker: positionalSignatureChecker,
-      options: positionalOptions,
-    });
-  // §11.4 compares the expectation and the bound identity as values. A structured expectation would
-  // be compared by identity here and by value in the Python port, so two conforming verifiers would
-  // return opposite verdicts on one ledger; §10.10 binds a single primitive, so it is refused.
+  const inputs = resolveInputs(second, {
+    adapter: positionalAdapter,
+    expectedPrincipal: positionalPrincipal,
+    countersignatureChecker: positionalCountersignatureChecker,
+    signatureChecker: positionalSignatureChecker,
+    options: positionalOptions,
+  });
+  refuseStructuredPrincipal(inputs.expectedPrincipal);
+  const state = resumedState(inputs.resumeFrom, 'chain', comparableInputs(inputs.expectedPrincipal, inputs.options));
+  const report = runChain(records, inputs, state.chain);
+  return { ...report, checkpoint: makeCheckpoint(state) };
+}
+
+// §11.4 compares the expectation and the bound identity as values. A structured expectation would be compared
+// by identity here and by value in the Python port, so two conforming verifiers would return opposite verdicts
+// on one ledger; §10.10 binds a single primitive, so it is refused.
+function refuseStructuredPrincipal(expectedPrincipal: unknown): void {
   if (
     expectedPrincipal !== undefined &&
     (typeof expectedPrincipal === 'object' || typeof expectedPrincipal === 'function')
@@ -419,13 +619,25 @@ export function verifyChain(
       'the expected principal is compared as a value; reduce a structured identity to a primitive (§10.10, §11.4)',
     );
   }
-  const issues: VerifyIssue[] = [];
-  const attempted = new Set<string>();
-  const numbered = new Map<string, number>();
-  let prevRecomputed = GENESIS_HASH;
-  let countersignatureUnchecked = false;
-  let l2Unchecked = false;
+}
 
+/**
+ * Read `records` on from `state`, which they advance, and report the whole chain read so far.
+ *
+ * `records` continue the chain `state` has read: the first must carry `seq` `state.count`.
+ */
+function runChain(
+  records: SealedRecord[],
+  inputs: ResolvedInputs,
+  state: ChainState,
+): Omit<VerifyReport, 'checkpoint'> {
+  const { anchoredDigest, adapter, expectedPrincipal, countersignatureChecker, signatureChecker, options } = inputs;
+  const issues = state.recordIssues;
+  const attempted = state.attempted;
+  const numbered = state.numbered;
+  let prevRecomputed = state.prevRecomputed;
+  let countersignatureUnchecked = state.countersignatureUnchecked;
+  let l2Unchecked = state.l2Unchecked;
   // Per-record, fail-closed (an absent identity !== the expected one): a valid chain transplanted under
   // the wrong principal passes hash + chain but fails this.
   const checkPrincipal = (record: SealedRecord): void => {
@@ -504,12 +716,15 @@ export function verifyChain(
     }
   };
 
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index];
+  const offset = state.count;
+  for (let position = 0; position < records.length; position += 1) {
+    const record = records[position];
     if (record === undefined) {
       continue;
     }
+    const index = offset + position;
     const event = record.event;
+    account(state.accounting, adapter.eventOf(event));
 
     if (record.seq !== index) {
       // Out-of-order is rolled up to seq-gap (Tier-1); the direction is a Tier-2 detail.
@@ -610,11 +825,17 @@ export function verifyChain(
     prevRecomputed = recomputed;
   }
 
+  state.prevRecomputed = prevRecomputed;
+  state.countersignatureUnchecked = countersignatureUnchecked;
+  state.l2Unchecked = l2Unchecked;
+  state.count = offset + records.length;
+
   // §11.4: a `signer_seq` missing within one key's sequence in one session, and not accounted for by a
   // sealed refusal, may mark a suppressed event. It is computable from the records alone - no registry -
   // so a verifier that omits it is silently dropping the one suppression signal the ledger carries.
-  for (const gap of unaccountedSignerSeq(records.map((record) => adapter.eventOf(record.event)))) {
-    issues.push({
+  const whole = [...issues];
+  for (const gap of unaccountedOf(state.accounting)) {
+    whole.push({
       seq: null,
       kind: reasons.SIGNER_SEQ_GAP,
       detail: `signer_seq ${gap.first}..${gap.last} of key ${gap.key_id} in session ${gap.session_id} is missing`,
@@ -623,7 +844,7 @@ export function verifyChain(
 
   const computedDigest = prevRecomputed;
   if (anchoredDigest !== undefined && anchoredDigest !== computedDigest) {
-    issues.push({
+    whole.push({
       seq: null,
       kind: DIGEST_MISMATCH,
       detail: `anchored ${anchoredDigest} != computed ${computedDigest}`,
@@ -638,12 +859,12 @@ export function verifyChain(
     unchecked.push('level-2-signature');
   }
   return {
-    ok: issues.length === 0,
-    count: records.length,
+    ok: whole.length === 0,
+    count: state.count,
     computedDigest,
-    issues,
+    issues: whole,
     unchecked,
-    complete: issues.length === 0 && unchecked.length === 0,
+    complete: whole.length === 0 && unchecked.length === 0,
   };
 }
 
@@ -684,44 +905,41 @@ export function verifyLedger(
   positionalSignatureChecker?: SignatureChecker,
   positionalOptions: VerifyOptions = {},
 ): VerifyReport {
-  const { anchoredDigest, adapter, expectedPrincipal, countersignatureChecker, signatureChecker, options } =
-    resolveInputs(second, {
-      adapter: positionalAdapter,
-      expectedPrincipal: positionalPrincipal,
-      countersignatureChecker: positionalCountersignatureChecker,
-      signatureChecker: positionalSignatureChecker,
-      options: positionalOptions,
-    });
-  const report = verifyChain(records, {
-    anchoredDigest,
-    adapter,
-    expectedPrincipal,
-    countersignatureChecker,
-    signatureChecker,
-    ...options,
+  const inputs = resolveInputs(second, {
+    adapter: positionalAdapter,
+    expectedPrincipal: positionalPrincipal,
+    countersignatureChecker: positionalCountersignatureChecker,
+    signatureChecker: positionalSignatureChecker,
+    options: positionalOptions,
   });
+  refuseStructuredPrincipal(inputs.expectedPrincipal);
+  const state = resumedState(inputs.resumeFrom, 'ledger', comparableInputs(inputs.expectedPrincipal, inputs.options));
+  const ledger = state.ledger ?? newLedgerState();
+  state.ledger = ledger;
+  const { adapter } = inputs;
+  const report = runChain(records, inputs, state.chain);
   const reported = new Set(report.issues.filter((issue) => issue.kind === SCHEMA_INVALID).map((issue) => issue.seq));
-  const schemaIssues: VerifyIssue[] = [];
   // A chain's versions do not go backwards (§11.4): no conforming host seals a record of an earlier
   // version after one of a later version, so only a rewrite places it there.
-  let latest = -1;
   for (const record of records) {
     const inner = adapter.eventOf(record.event);
     const version =
       inner !== null && typeof inner === 'object' ? (inner as Record<string, unknown>)[fields.SPEC_VERSION] : undefined;
     const rank = (KNOWN_SPEC_VERSIONS as readonly unknown[]).indexOf(version);
-    const regressed = rank !== -1 && rank < latest;
-    latest = Math.max(latest, rank);
+    const regressed = rank !== -1 && rank < ledger.latest;
+    ledger.latest = Math.max(ledger.latest, rank);
     const structural =
       firstSealedValidationError(inner) ??
       (regressed ? `spec_version ${String(version)} is sealed after a record of a later version` : null);
     if (structural !== null && !reported.has(record.seq)) {
-      schemaIssues.push({ seq: record.seq, kind: reasons.SCHEMA_INVALID, detail: structural });
+      ledger.schemaIssues.push({ seq: record.seq, kind: reasons.SCHEMA_INVALID, detail: structural });
     }
+    readRetrieval(ledger, record, adapter);
   }
-  schemaIssues.push(...retrievalIssues(records, adapter));
+  const checkpoint = makeCheckpoint(state);
+  const schemaIssues = [...ledger.schemaIssues, ...retrievalIssues(ledger)];
   if (schemaIssues.length === 0) {
-    return report;
+    return { ...report, checkpoint };
   }
   return {
     ok: false,
@@ -730,6 +948,7 @@ export function verifyLedger(
     issues: [...report.issues, ...schemaIssues],
     unchecked: report.unchecked,
     complete: false,
+    checkpoint,
   };
 }
 
@@ -740,36 +959,34 @@ export function verifyLedger(
  * accounts for a refusal (§7.2): a session holding more than one retrieval attempt id, or more than one `origin`,
  * is `replay-detected`. Whether a session was a read's is not in the ledger.
  */
-function retrievalIssues(records: readonly SealedRecord[], adapter: RecordAdapter): VerifyIssue[] {
-  const attempts = new Set<string>();
-  const ids = new Map<string, Set<string>>();
-  const origins = new Map<string, Set<string>>();
-  for (const record of records) {
-    const key = operationKey(adapter.sessionOf?.(record.event), adapter.idOf(record.event));
-    if (adapter.isAttempt(record.event)) {
-      attempts.add(key);
-    } else if (!attempts.has(key)) {
-      continue;
-    }
-    const inner = adapter.eventOf(record.event);
-    if (inner === null || typeof inner !== 'object') {
-      continue;
-    }
-    const event = inner as Record<string, unknown>;
-    const origin = event[fields.ORIGIN];
-    const sessionId = event[fields.SESSION_ID];
-    if (typeof origin !== 'string' || typeof sessionId !== 'string') {
-      continue;
-    }
-    ids.set(sessionId, (ids.get(sessionId) ?? new Set()).add(String(event[fields.ID])));
-    origins.set(sessionId, (origins.get(sessionId) ?? new Set()).add(origin));
+function readRetrieval(ledger: LedgerState, record: SealedRecord, adapter: RecordAdapter): void {
+  const key = operationKey(adapter.sessionOf?.(record.event), adapter.idOf(record.event));
+  if (adapter.isAttempt(record.event)) {
+    ledger.retrievalAttempts.add(key);
+  } else if (!ledger.retrievalAttempts.has(key)) {
+    return;
   }
+  const inner = adapter.eventOf(record.event);
+  if (inner === null || typeof inner !== 'object') {
+    return;
+  }
+  const event = inner as Record<string, unknown>;
+  const origin = event[fields.ORIGIN];
+  const sessionId = event[fields.SESSION_ID];
+  if (typeof origin !== 'string' || typeof sessionId !== 'string') {
+    return;
+  }
+  ledger.retrievalIds.set(sessionId, (ledger.retrievalIds.get(sessionId) ?? new Set()).add(String(event[fields.ID])));
+  ledger.retrievalOrigins.set(sessionId, (ledger.retrievalOrigins.get(sessionId) ?? new Set()).add(origin));
+}
+
+function retrievalIssues(ledger: LedgerState): VerifyIssue[] {
   const issues: VerifyIssue[] = [];
-  for (const sessionId of [...ids.keys()].sort()) {
-    if ((ids.get(sessionId)?.size ?? 0) > 1) {
+  for (const sessionId of [...ledger.retrievalIds.keys()].sort()) {
+    if ((ledger.retrievalIds.get(sessionId)?.size ?? 0) > 1) {
       issues.push({ seq: null, kind: REPLAY_DETECTED, detail: `session ${sessionId}: more than one retrieval` });
     }
-    if ((origins.get(sessionId)?.size ?? 0) > 1) {
+    if ((ledger.retrievalOrigins.get(sessionId)?.size ?? 0) > 1) {
       issues.push({ seq: null, kind: REPLAY_DETECTED, detail: `session ${sessionId}: more than one origin` });
     }
   }

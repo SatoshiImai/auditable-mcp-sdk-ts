@@ -59,7 +59,7 @@ Alpha, tracking `auditable-mcp/0.5`. The public API is unstable while the spec i
 Releases are published as tags of this repository, not to the npm registry:
 
 ```bash
-npm install git+https://github.com/SatoshiImai/auditable-mcp-sdk-ts.git#v0.5.0
+npm install git+https://github.com/SatoshiImai/auditable-mcp-sdk-ts.git#v0.5.1
 ```
 
 ESM-only. Requires Node.js 20+ (the core is runtime-agnostic and also runs on browsers, Deno, and
@@ -274,6 +274,27 @@ if (!report.ok) {
   }
 }
 ```
+
+A chain that keeps growing need not be recomputed from genesis each time. Keep the `checkpoint` a report
+returns, and verify only the records sealed since, going on from it; the report is the one a verification of
+the whole chain would return. This is the practice of a transparency-log auditor that keeps the last
+checkpoint it verified ([C2SP tlog-checkpoint](https://c2sp.org/tlog-checkpoint)), with the chain's own link standing in for a consistency proof.
+
+```ts
+const first = verifyLedger(records);
+// later, once the chain has grown
+const report = verifyLedger(newRecords, { resumeFrom: first.checkpoint, anchoredDigest: trustedTailDigest });
+```
+
+- A checkpoint is made only by a verification, and holds everything the §11.4 procedures carry from one record
+  to the next. It is the verifier's own record of a chain it recomputed from genesis; it is not a position that
+  can be supplied from elsewhere, and one that was not returned by a verification is refused.
+- Pass the same adapter, checkers, and out-of-band inputs as the verification that made it. Those that can be
+  compared (`expectedPrincipal`, `countersignatureRequired`, `expectedIdentity`) are, and a difference is refused.
+- What going on does not recompute is the records before the checkpoint. A record there whose body was changed
+  afterwards is found only by verifying the whole chain again, so a verifier that keeps a checkpoint also
+  verifies the whole chain from time to time. A record that went missing or was replaced at the checkpoint
+  itself is found, because the next record does not link to what was verified.
 
 ### 8. Over a real MCP connection
 
