@@ -141,6 +141,7 @@ export {
   type SignatureChecker,
   type UnaccountedSignerSeq,
   unaccountedSignerSeq,
+  type VerifyCheckpoint,
   type VerifyIssue,
   type VerifyLedgerOptions,
   type VerifyOptions,
@@ -150,5 +151,5 @@ export {
 } from './verify';
 export { type AuditSpec, withAudit } from './with-audit';
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.5.1';
 export { disclosureOf, newSalt, openSaltedHash, SALTED_HASH_PATTERN, saltedHashOf } from './salted-hash';
