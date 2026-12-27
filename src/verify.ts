@@ -16,6 +16,7 @@ import type { SealedRecord } from './ledger';
 import { firstSealedValidationError, isSessionlessSpecVersion, KNOWN_SPEC_VERSIONS, Outcome } from './models';
 import * as reasons from './reasons';
 import { AmcpUsageError } from './transport';
+import { VERSION } from './version';
 
 // A verifier reports only the §7.6 Tier-1 anomaly kinds. Re-exported here for convenience so callers
 // can match against them without importing `reasons` directly; finer causes go in `detail` (Tier-2).
@@ -1004,4 +1005,349 @@ function retrievalIssues(ledger: LedgerState): VerifyIssue[] {
     }
   }
   return issues;
+}
+
+/**
+ * A checkpoint refused on export or import: not one a verification returned, written by another SDK or version,
+ * under another context, or not of the form this SDK writes. A caller that meets it verifies the chain from genesis.
+ */
+export class CheckpointRefused extends AmcpUsageError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckpointRefused';
+  }
+}
+
+/** Exporting a checkpoint. */
+export interface ExportCheckpointOptions {
+  /**
+   * What the checkpoint is of, as the caller names it (the chain's partition, the adapter's version): an import must
+   * name it alike. It tells one chain's checkpoint from another's; it is stored as written and defends nothing.
+   */
+  context: string;
+}
+
+/** Importing a checkpoint. */
+export interface ImportCheckpointOptions {
+  /**
+   * The caller trusts where the checkpoint was kept as it trusts this verifier's memory. Required: a checkpoint read
+   * back carries no proof that this verifier computed it, so whoever can write the store can make it say anything,
+   * and that store needs the protection a §8.3 anchor needs.
+   */
+  trust: 'storage';
+  /** As named when it was exported. */
+  context: string;
+}
+
+const CHECKPOINT_FORMAT = 'auditable-mcp-checkpoint/1';
+const CHECKPOINT_SDK = `auditable-mcp-sdk-ts@${VERSION}`;
+
+/** A value written as JSON as it is, or refused: one JSON would not give back alike. */
+function jsonValue(value: unknown, where: string): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new CheckpointRefused(`${where} is a number JSON cannot hold`);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, index) => jsonValue(item, `${where}[${index}]`));
+  }
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, jsonValue(item, `${where}.${key}`)]),
+    );
+  }
+  throw new CheckpointRefused(`${where} is a ${typeof value} JSON cannot hold`);
+}
+
+/** The expected principal, which is compared with `===`, written so that it reads back to a value `===` to it. */
+function principalOut(value: unknown): unknown {
+  if (value === undefined) {
+    return { type: 'undefined' };
+  }
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return { type: typeof value, value };
+  }
+  if (typeof value === 'number' && !Number.isNaN(value)) {
+    return { type: 'number', value: Number.isFinite(value) ? value : String(value) };
+  }
+  if (typeof value === 'bigint') {
+    return { type: 'bigint', value: String(value) };
+  }
+  throw new CheckpointRefused(`the expected principal is a ${typeof value}, which a checkpoint cannot carry`);
+}
+
+function principalIn(written: unknown): unknown {
+  const { type, value } = record(written, 'inputs.expectedPrincipal');
+  switch (type) {
+    case 'undefined':
+      return undefined;
+    case 'string':
+    case 'boolean':
+      if (typeof value !== type) break;
+      return value;
+    case 'number':
+      if (typeof value === 'number') return value;
+      if (value === 'Infinity' || value === '-Infinity') return Number(value);
+      break;
+    case 'bigint':
+      if (typeof value === 'string' && /^-?\d+$/.test(value)) return BigInt(value);
+      break;
+  }
+  throw new CheckpointRefused('inputs.expectedPrincipal is not of the form this SDK writes');
+}
+
+function record(value: unknown, where: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new CheckpointRefused(`${where} is not an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function list(value: unknown, where: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new CheckpointRefused(`${where} is not an array`);
+  }
+  return value;
+}
+
+function text(value: unknown, where: string): string {
+  if (typeof value !== 'string') {
+    throw new CheckpointRefused(`${where} is not a string`);
+  }
+  return value;
+}
+
+function count(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new CheckpointRefused(`${where} is not a count`);
+  }
+  return value;
+}
+
+function flag(value: unknown, where: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new CheckpointRefused(`${where} is not a boolean`);
+  }
+  return value;
+}
+
+function finite(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new CheckpointRefused(`${where} is not a number`);
+  }
+  return value;
+}
+
+function issuesIn(value: unknown, where: string): VerifyIssue[] {
+  return list(value, where).map((item, index) => {
+    const at = `${where}[${index}]`;
+    const issue = record(item, at);
+    const seq = issue.seq === null ? null : finite(issue.seq, `${at}.seq`);
+    return { seq, kind: text(issue.kind, `${at}.kind`), detail: text(issue.detail, `${at}.detail`) };
+  });
+}
+
+function stringsIn(value: unknown, where: string): Set<string> {
+  return new Set(list(value, where).map((item, index) => text(item, `${where}[${index}]`)));
+}
+
+function entriesIn(value: unknown, where: string): [string, unknown][] {
+  return list(value, where).map((item, index) => {
+    const pair = list(item, `${where}[${index}]`);
+    if (pair.length !== 2) {
+      throw new CheckpointRefused(`${where}[${index}] is not a pair`);
+    }
+    return [text(pair[0], `${where}[${index}][0]`), pair[1]];
+  });
+}
+
+function stateOut(state: CheckpointState): unknown {
+  const { chain, ledger } = state;
+  return {
+    chain: {
+      count: chain.count,
+      prevRecomputed: jsonValue(chain.prevRecomputed, 'the computed digest'),
+      attempted: [...chain.attempted],
+      numbered: [...chain.numbered],
+      countersignatureUnchecked: chain.countersignatureUnchecked,
+      l2Unchecked: chain.l2Unchecked,
+      recordIssues: jsonValue(chain.recordIssues, 'a finding'),
+      accounting: {
+        sealedAttempts: [...chain.accounting.sealedAttempts],
+        groups: jsonValue([...chain.accounting.groups], 'the signer-seq accounting'),
+      },
+    },
+    ledger:
+      ledger === undefined
+        ? null
+        : {
+            latest: ledger.latest,
+            schemaIssues: jsonValue(ledger.schemaIssues, 'a finding'),
+            retrievalAttempts: [...ledger.retrievalAttempts],
+            retrievalIds: [...ledger.retrievalIds].map(([session, ids]) => [session, [...ids]]),
+            retrievalOrigins: [...ledger.retrievalOrigins].map(([session, origins]) => [session, [...origins]]),
+          },
+  };
+}
+
+function chainIn(value: unknown): ChainState {
+  const chain = record(value, 'state.chain');
+  const accounting = record(chain.accounting, 'state.chain.accounting');
+  return {
+    count: count(chain.count, 'state.chain.count'),
+    prevRecomputed: chain.prevRecomputed as string,
+    attempted: stringsIn(chain.attempted, 'state.chain.attempted'),
+    numbered: new Map(
+      entriesIn(chain.numbered, 'state.chain.numbered').map(([key, seq]) => [
+        key,
+        finite(seq, 'state.chain.numbered seq'),
+      ]),
+    ),
+    countersignatureUnchecked: flag(chain.countersignatureUnchecked, 'state.chain.countersignatureUnchecked'),
+    l2Unchecked: flag(chain.l2Unchecked, 'state.chain.l2Unchecked'),
+    recordIssues: issuesIn(chain.recordIssues, 'state.chain.recordIssues'),
+    accounting: {
+      sealedAttempts: stringsIn(accounting.sealedAttempts, 'state.chain.accounting.sealedAttempts'),
+      groups: new Map(
+        entriesIn(accounting.groups, 'state.chain.accounting.groups').map(([key, written]) => {
+          const at = `state.chain.accounting.groups ${key}`;
+          const entry = record(written, at);
+          const numbers = (items: unknown, name: string) =>
+            list(items, `${at}.${name}`).map((item) => finite(item, `${at}.${name}`));
+          return [
+            key,
+            {
+              keyId: text(entry.keyId, `${at}.keyId`),
+              sessionId: text(entry.sessionId, `${at}.sessionId`),
+              values: numbers(entry.values, 'values'),
+              refusals: numbers(entry.refusals, 'refusals'),
+            },
+          ];
+        }),
+      ),
+    },
+  };
+}
+
+function ledgerIn(value: unknown): LedgerState | undefined {
+  if (value === null) {
+    return undefined;
+  }
+  const ledger = record(value, 'state.ledger');
+  const bySession = (items: unknown, name: string) =>
+    new Map(
+      entriesIn(items, `state.ledger.${name}`).map(([session, set]) => [
+        session,
+        stringsIn(set, `state.ledger.${name} ${session}`),
+      ]),
+    );
+  const latest = ledger.latest;
+  if (typeof latest !== 'number' || !Number.isSafeInteger(latest) || latest < -1) {
+    throw new CheckpointRefused('state.ledger.latest is not a rank');
+  }
+  return {
+    latest,
+    schemaIssues: issuesIn(ledger.schemaIssues, 'state.ledger.schemaIssues'),
+    retrievalAttempts: stringsIn(ledger.retrievalAttempts, 'state.ledger.retrievalAttempts'),
+    retrievalIds: bySession(ledger.retrievalIds, 'retrievalIds'),
+    retrievalOrigins: bySession(ledger.retrievalOrigins, 'retrievalOrigins'),
+  };
+}
+
+function contextOf(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new CheckpointRefused('a checkpoint is exported and imported under a context, a non-empty string');
+  }
+  return value;
+}
+
+/**
+ * Write a checkpoint `verifyChain` or `verifyLedger` returned as text, to be kept outside this process and read back
+ * by `importCheckpoint` in a process running this same SDK version.
+ *
+ * The text is this SDK's own: another SDK, language or version refuses it, since what a checkpoint carries is how
+ * this version's checks stood, and going on from another's would report what no verification of the whole chain
+ * reports. It holds the findings so far and the attempts read, so it grows with the chain.
+ *
+ * @throws {CheckpointRefused} If `checkpoint` is not one a verification returned, `context` is empty, or the state
+ *   holds a value JSON cannot hold (a non-finite number, an expected principal that is a symbol).
+ */
+export function exportCheckpoint(checkpoint: VerifyCheckpoint, options: ExportCheckpointOptions): string {
+  const state = checkpointStates.get(checkpoint);
+  if (state === undefined) {
+    throw new CheckpointRefused('only a checkpoint a verification returned is exported');
+  }
+  return JSON.stringify({
+    format: CHECKPOINT_FORMAT,
+    sdk: CHECKPOINT_SDK,
+    kind: state.kind,
+    context: contextOf(options?.context),
+    inputs: { expectedPrincipal: principalOut(state.inputs.expectedPrincipal), others: state.inputs.others },
+    count: state.chain.count,
+    computedDigest: jsonValue(state.chain.prevRecomputed, 'the computed digest'),
+    state: stateOut(state),
+  });
+}
+
+/**
+ * Read a checkpoint `exportCheckpoint` wrote back, as one to pass as `resumeFrom`: going on from it reports what
+ * going on from the checkpoint that was exported would.
+ *
+ * The caller vouches for where it was kept (`trust: 'storage'`): nothing in the text proves this verifier computed it.
+ * Keeping an older checkpoint is safe, and costs only the records verified again. A ledger cut back past the
+ * checkpoint is the caller's to tell from its tail: verify the whole chain with the checkpoint's `computedDigest` as
+ * `anchoredDigest`, and the cut is reported as `digest-mismatch` (§8.3).
+ *
+ * @throws {CheckpointRefused} If `trust` is not `'storage'`, `context` differs or is empty, or the text was not
+ *   written by `exportCheckpoint` of this SDK version.
+ */
+export function importCheckpoint(serialized: string, options: ImportCheckpointOptions): VerifyCheckpoint {
+  if (options?.trust !== 'storage') {
+    throw new CheckpointRefused("a checkpoint is imported only when the caller trusts its storage (trust: 'storage')");
+  }
+  const context = contextOf(options.context);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text(serialized, 'a checkpoint'));
+  } catch (error) {
+    if (error instanceof CheckpointRefused) throw error;
+    throw new CheckpointRefused('a checkpoint is not JSON');
+  }
+  const written = record(parsed, 'a checkpoint');
+  if (written.format !== CHECKPOINT_FORMAT) {
+    throw new CheckpointRefused(`a checkpoint of format ${String(written.format)} is not one this SDK reads`);
+  }
+  if (written.sdk !== CHECKPOINT_SDK) {
+    throw new CheckpointRefused(`a checkpoint written by ${String(written.sdk)} is read back only by that SDK`);
+  }
+  if (written.kind !== 'chain' && written.kind !== 'ledger') {
+    throw new CheckpointRefused('a checkpoint is of verifyChain or of verifyLedger');
+  }
+  if (written.context !== context) {
+    throw new CheckpointRefused('a checkpoint is imported under the context it was exported under');
+  }
+  const inputs = record(written.inputs, 'inputs');
+  const state = record(written.state, 'state');
+  const chain = chainIn(state.chain);
+  const ledger = ledgerIn(state.ledger);
+  if ((written.kind === 'ledger') !== (ledger !== undefined)) {
+    throw new CheckpointRefused('a checkpoint of verifyLedger carries the ledger state, and only that one');
+  }
+  if (
+    written.count !== chain.count ||
+    JSON.stringify(written.computedDigest) !== JSON.stringify(chain.prevRecomputed)
+  ) {
+    throw new CheckpointRefused('a checkpoint does not say the count and digest its state holds');
+  }
+  return makeCheckpoint({
+    kind: written.kind,
+    inputs: { expectedPrincipal: principalIn(inputs.expectedPrincipal), others: text(inputs.others, 'inputs.others') },
+    chain,
+    ledger,
+  });
 }

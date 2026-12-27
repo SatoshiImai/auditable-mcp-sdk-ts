@@ -1,6 +1,6 @@
 {
   "name": "auditable-mcp-sdk",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Auditable MCP SDK — a protocol machine for tool self-attestation into a tamper-evident host ledger (auditable-mcp/0.5).",
   "type": "module",
   "license": "MIT",
