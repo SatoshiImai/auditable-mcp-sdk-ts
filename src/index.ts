@@ -118,6 +118,7 @@ export {
   unavailableResponseSchema,
 } from './models';
 export type { AbortReason } from './reasons';
+export { disclosureOf, newSalt, openSaltedHash, SALTED_HASH_PATTERN, saltedHashOf } from './salted-hash';
 export {
   type ActionOptions,
   AmcpAbortedError,
@@ -134,9 +135,14 @@ export {
 export { InMemoryLedgerRepository, type LedgerRepository, RepositoryError } from './storage';
 export { AmcpUsageError, type AuditEndpoint, type AuditTransport, accept, reject, unavailable } from './transport';
 export {
+  CheckpointRefused,
   type CountersignatureChecker,
   DEFAULT_ADAPTER,
   type ExpectedIdentity,
+  type ExportCheckpointOptions,
+  exportCheckpoint,
+  type ImportCheckpointOptions,
+  importCheckpoint,
   type RecordAdapter,
   type SignatureChecker,
   type UnaccountedSignerSeq,
@@ -149,7 +155,8 @@ export {
   verifyChain,
   verifyLedger,
 } from './verify';
-export { type AuditSpec, withAudit } from './with-audit';
 
-export const VERSION = '0.5.1';
-export { disclosureOf, newSalt, openSaltedHash, SALTED_HASH_PATTERN, saltedHashOf } from './salted-hash';
+import { VERSION as SDK_VERSION } from './version';
+
+export const VERSION = SDK_VERSION;
+export { type AuditSpec, withAudit } from './with-audit';
