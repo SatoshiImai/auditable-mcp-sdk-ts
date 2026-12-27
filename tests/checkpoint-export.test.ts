@@ -1,6 +1,7 @@
 /** A checkpoint kept outside the process and read back goes on as the checkpoint it was exported from. */
 
 import { describe, expect, it } from 'vitest';
+import packageJson from '../package.json';
 import type { SealedRecord } from '../src/ledger';
 import { AmcpUsageError } from '../src/transport';
 import {
@@ -221,5 +222,48 @@ describe('a ledger cut back past a kept checkpoint', () => {
     const cut = verifyChain(records.slice(0, records.length - 3), { anchoredDigest: checkpoint.computedDigest });
 
     expect(cut.issues.map((issue) => issue.kind)).toContain('digest-mismatch');
+  });
+});
+
+describe('what a kept checkpoint carries from records that did not canonicalize', () => {
+  it('goes on from a chain holding a record whose seq is not a number, however it is cut', () => {
+    const records = eventful();
+    records[2] = { ...(records[2] as SealedRecord), seq: 'two' as unknown as number };
+    const whole = withoutCheckpoint(verifyChain(records));
+
+    for (let cut = 0; cut <= records.length; cut += 1) {
+      const first = verifyChain(records.slice(0, cut)).checkpoint as VerifyCheckpoint;
+      expect(withoutCheckpoint(verifyChain(records.slice(cut), { resumeFrom: kept(first) })), `cut ${cut}`).toEqual(
+        whole,
+      );
+    }
+  });
+});
+
+describe('a text that is not one this SDK wrote', () => {
+  it('is refused as CheckpointRefused, however deep it nests', () => {
+    const serialized = exported(verifyChain, eventful().slice(0, 5));
+    const digest = (JSON.parse(serialized) as { computedDigest: string }).computedDigest;
+    const deep = `${'['.repeat(100_000)}"x"${']'.repeat(100_000)}`;
+
+    expect(() =>
+      importCheckpoint(serialized.replaceAll(JSON.stringify(digest), deep), { trust: 'storage', context: CONTEXT }),
+    ).toThrow(CheckpointRefused);
+  });
+
+  it('is refused when its computed digest is missing from the state', () => {
+    const serialized = exported(verifyChain, eventful().slice(0, 5));
+    const missing = rewritten(serialized, (w) => {
+      delete (w as { computedDigest?: unknown }).computedDigest;
+      delete (w.state as { chain: { prevRecomputed?: unknown } }).chain.prevRecomputed;
+    });
+
+    expect(() => importCheckpoint(missing, { trust: 'storage', context: CONTEXT })).toThrow(CheckpointRefused);
+  });
+});
+
+describe('the version a checkpoint is written under', () => {
+  it('is the package version, so an upgrade sets every kept checkpoint aside', () => {
+    expect(VERSION).toBe(packageJson.version);
   });
 });

@@ -1136,9 +1136,10 @@ function flag(value: unknown, where: string): boolean {
   return value;
 }
 
-function finite(value: unknown, where: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new CheckpointRefused(`${where} is not a number`);
+/** A value read back as written: a record that did not canonicalize may have left one of any JSON type. */
+function present(value: unknown, where: string): unknown {
+  if (value === undefined) {
+    throw new CheckpointRefused(`${where} is missing`);
   }
   return value;
 }
@@ -1147,8 +1148,11 @@ function issuesIn(value: unknown, where: string): VerifyIssue[] {
   return list(value, where).map((item, index) => {
     const at = `${where}[${index}]`;
     const issue = record(item, at);
-    const seq = issue.seq === null ? null : finite(issue.seq, `${at}.seq`);
-    return { seq, kind: text(issue.kind, `${at}.kind`), detail: text(issue.detail, `${at}.detail`) };
+    return {
+      seq: present(issue.seq, `${at}.seq`) as number | null,
+      kind: text(issue.kind, `${at}.kind`),
+      detail: text(issue.detail, `${at}.detail`),
+    };
   });
 }
 
@@ -1200,12 +1204,12 @@ function chainIn(value: unknown): ChainState {
   const accounting = record(chain.accounting, 'state.chain.accounting');
   return {
     count: count(chain.count, 'state.chain.count'),
-    prevRecomputed: chain.prevRecomputed as string,
+    prevRecomputed: present(chain.prevRecomputed, 'state.chain.prevRecomputed') as string,
     attempted: stringsIn(chain.attempted, 'state.chain.attempted'),
     numbered: new Map(
       entriesIn(chain.numbered, 'state.chain.numbered').map(([key, seq]) => [
         key,
-        finite(seq, 'state.chain.numbered seq'),
+        present(seq, 'state.chain.numbered seq') as number,
       ]),
     ),
     countersignatureUnchecked: flag(chain.countersignatureUnchecked, 'state.chain.countersignatureUnchecked'),
@@ -1218,7 +1222,7 @@ function chainIn(value: unknown): ChainState {
           const at = `state.chain.accounting.groups ${key}`;
           const entry = record(written, at);
           const numbers = (items: unknown, name: string) =>
-            list(items, `${at}.${name}`).map((item) => finite(item, `${at}.${name}`));
+            list(items, `${at}.${name}`).map((item) => count(item, `${at}.${name}`));
           return [
             key,
             {
@@ -1307,6 +1311,16 @@ export function exportCheckpoint(checkpoint: VerifyCheckpoint, options: ExportCh
  *   written by `exportCheckpoint` of this SDK version.
  */
 export function importCheckpoint(serialized: string, options: ImportCheckpointOptions): VerifyCheckpoint {
+  try {
+    return checkpointFrom(serialized, options);
+  } catch (error) {
+    if (error instanceof CheckpointRefused) throw error;
+    // A text nested past what the engine can walk, or otherwise not of this SDK's form.
+    throw new CheckpointRefused(`a checkpoint does not read back: ${error instanceof Error ? error.name : 'error'}`);
+  }
+}
+
+function checkpointFrom(serialized: string, options: ImportCheckpointOptions): VerifyCheckpoint {
   if (options?.trust !== 'storage') {
     throw new CheckpointRefused("a checkpoint is imported only when the caller trusts its storage (trust: 'storage')");
   }
